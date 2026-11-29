@@ -20,4 +20,6 @@ __pycache__/
 api.bin
 settings.bin
 owner*.bin
+gaze-calibration.json
+gaze-photos/
 window-state.json

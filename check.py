@@ -1,5 +1,6 @@
 """Offline checks: only a disposable test window is minimized. No camera or network."""
 import json
+import math
 import os
 import sys
 import tempfile
@@ -15,105 +16,171 @@ import tkinter as tk
 import desktop
 import watch
 from vision import Vision, annotate, cloud, PROFILE
-from events import EventGate, other_people_watching
-from observer import Scene
+from PIL import ImageDraw
+from events import EventGate, confirmed_viewer_tracks
+from observer import Face, Observer, Scene
+from gaze_review import GazeReview,ReviewSettings,Sample,watching_seconds
 from types import SimpleNamespace
-from concurrent.futures import Future
+from contextlib import contextmanager
 
 class Checks(unittest.TestCase):
+    def test_gaze_review_tracks_people_separately_and_keeps_latest_photo(self):
+        settings=ReviewSettings.parse(True,4,1,2)
+        review=GazeReview(settings,"dummy")
+        frame=np.zeros((64,64,3),np.uint8)
+        pair=self.scene(2,True,True)
+        initial=[{1:True,2:False},{1:True,2:True},{1:True,2:True}]
+        with patch("gaze_review.confirm_gaze_samples",side_effect=lambda key,frames:({f[0] for f in frames},10)) as api:
+            for i,gazes in enumerate(initial):
+                review.observe(100+i*.5,frame,pair,gazes)
+            self.assertIsNone(review.pending)  # Exactly the threshold is insufficient.
+            review.observe(101.5,frame,pair,{1:True,2:False})
+            self.assertEqual(review.pending[0],1)
+            review.pending[2].result(timeout=2)
+            frame.fill(200)
+            review.observe(102,frame,pair,{1:False,2:False})
+            confirmed,photo,usage=review.result()
+            self.assertTrue(confirmed)
+            self.assertEqual(usage,10)
+            image=cv2.imdecode(np.frombuffer(photo,np.uint8),cv2.IMREAD_COLOR)
+            self.assertEqual(image.shape,(20,20,3))
+            self.assertEqual(int(image.mean()),200)
+            api.assert_called_once()
+        samples=[Sample(t,True,b"","center") for t in (0,.5,1,2,2.5)]
+        self.assertEqual(watching_seconds(samples,.25,{1,2,3,4,5}),1.25)
+        self.assertEqual(watching_seconds(samples,0,{1,3,4,5}),.5)
+
+    def test_camera_and_below_count_as_watching(self):
+        observer=Observer.__new__(Observer)
+        observer.pose=Mock(return_value={axis:np.zeros(1) for axis in ("y","p","r")})
+        observer.pose.output.side_effect=lambda name:name[6]
+        observer.gaze=Mock()
+        frame=np.zeros((200,200,3),np.uint8)
+        face=Face(np.array([50,50,100,100,80,95,120,95],np.float32))
+        for horizontal,vertical,expected in ((0,0,True),(0,-40,True),(0,-55,False),
+                                             (0,24,False),(40,-20,False)):
+            with self.subTest(horizontal=horizontal,vertical=vertical):
+                observer.gaze.return_value=[np.array([math.tan(math.radians(horizontal)),
+                                                      math.tan(math.radians(vertical)),-1])]
+                self.assertIs(observer.gaze_at_screen(frame,face),expected)
+
+    def test_bystanders_must_look_toward_the_screen_from_their_side(self):
+        observer=Observer.__new__(Observer)
+        for position,angle,expected in ((.2,22,True),(.2,0,False),(.2,-22,False),(.2,65,False),
+                                        (.8,-22,True),(.8,0,False),(.8,22,False),(.8,-65,False),
+                                        (.5,0,True),(.5,25,False),(.5,-25,False)):
+            with self.subTest(position=position,angle=angle):
+                self.assertIs(observer.is_bystander_direction(position,angle,-10),expected)
+
+    def test_gaze_labels_on_camera_preview(self):
+        frame=np.zeros((120,480,3),np.uint8)
+        scene=self.scene(3,True,False,None)
+        with patch.object(ImageDraw.ImageDraw,"text",autospec=True) as draw:
+            annotate(frame,scene,1,"本人",gazes={1:True,2:False,3:None})
+        self.assertEqual([call.args[2] for call in draw.call_args_list],
+                         ["本人 · 注视","F2 · 未注视","F3 · 待确认"])
+
     def test_guard_starts_with_multiple_people(self):
-        for watching in (True,False):
-            with self.subTest(other_person_watching=watching):
-                root=tk.Tk()
-                with patch.object(watch.Panel,"connect"),patch.object(watch.Panel,"tick"):
-                    app=watch.Panel(root)
-                now=100.
-                frame=np.zeros((64,64,3),np.uint8)
-                # Before the first monitored frame, the preview has not counted people.
-                preview=self.scene(0,False,watching)
-                # The local estimate may incorrectly flag a bystander staring past the display.
-                pair=self.scene(2,False,True)
-                away=self.scene(2,False,False)
-                app.cam=Mock(latest=(now,frame,preview))
-                app.desktop=Mock(state=None)
-                app.desktop.hide.side_effect=lambda:setattr(app.desktop,"state",{})
-                app.desktop.restore.side_effect=lambda:setattr(app.desktop,"state",None)
-                app.vision=Mock()
-                app.vision.verified.side_effect=lambda before, after, track: track==1
-                app.vision.observer.gaze_at_screen.side_effect=lambda frame, face:face.looking
-                app.key="dummy"
-                app.awaiting_frame=False
-                review=Future()
-
-                def observe(scene,elapsed=.1):
-                    nonlocal now
-                    now+=elapsed
-                    app.cam.latest=(now,frame,scene)
-                    app.update()
-
-                try:
-                    with patch.object(app.shortcut,"ok",True),patch.object(watch.time,"monotonic",side_effect=lambda:now),patch.object(watch,"show_dialog",return_value=True),patch.object(app,"submit_review",return_value=review):
-                        app.start()
-                        observe(pair)
-                        self.assertIsNone(app.desktop.state)
-                        observe(pair)
-                        self.assertTrue(app.active)
-                        self.assertIsNone(app.desktop.state)
-                        self.assertIsNone(app.job)
-                        observe(away,elapsed=.4)
-                        observe(pair,elapsed=.4)
-                        observe(pair,elapsed=.5)
-                        self.assertIsNone(app.job)
-                        self.assertIsNone(app.desktop.state)
-                        observe(pair,elapsed=.6)
-                        self.assertIs(app.job,review)
-                        viewers=["F2"] if watching else []
-                        review.set_result((json.dumps(dict(people=2,other_viewers=viewers,uncertain=False)),20))
-                        observe(pair)
-                        observe(pair)
-                        if watching:
-                            self.assertIsNotNone(app.desktop.state)
-                            self.assertIsNone(app.job)
-                            observe(pair,elapsed=55)
-                            self.assertTrue(app.active)
-                            self.assertIsNotNone(app.desktop.state)
-                            obsolete=Future()
-                            with patch.object(app,"submit_review",return_value=obsolete):
-                                observe(away,elapsed=.6)
-                                observe(away,elapsed=1.1)
-                                self.assertIs(app.job,obsolete)
-                                # The camera sees the person look back before the old reply arrives.
-                                observe(pair,elapsed=.4)
-                                obsolete.set_result(('{"people":2,"other_viewers":[],"uncertain":false}',9))
-                                observe(pair)
-                                observe(pair)
-                                self.assertIsNotNone(app.desktop.state)
-                            pair=away
-                            review=Future()
-                            with patch.object(app,"submit_review",return_value=review):
-                                observe(pair,elapsed=.6)
-                                self.assertIsNone(app.job)
-                                observe(pair,elapsed=1.1)
-                                self.assertIs(app.job,review)
-                                self.assertIsNotNone(app.desktop.state)
-                                review.set_result(('{"people":2,"other_viewers":[],"uncertain":false}',9))
-                                observe(pair)
-                                observe(pair)
-                        self.assertTrue(app.active)
-                        self.assertIsNone(app.desktop.state)
-                finally:
-                    app.close()
+        for looking in (True,False,None):
+            with self.subTest(other_person_looking=looking):
+                with self.guard(key="stored-key") as (app,observe,api):
+                    pair=self.scene(2,False,looking)
+                    observe(pair)
+                    observe(pair)
+                    self.assertTrue(app.active)
+                    self.assertEqual(app.desktop.state is not None,looking is True)
+                    self.assertEqual(app.preview_gazes,{2:looking})
+                    observe(self.scene(2,False,True),.3)
+                    self.assertIsNotNone(app.desktop.state)
+                    observe(self.scene(2,False,None),.3)
+                    self.assertIsNotNone(app.desktop.state)
+                    observe(self.scene(2,True,False),.3)
+                    self.assertIsNone(app.desktop.state)
+                    api.assert_not_called()
 
     def test_guard_start_and_return(self):
+        with self.guard() as (app,observe,api):
+            solo=self.scene(1,True)
+            observe(solo)
+            observe(solo)
+            self.assertTrue(app.armed)
+            self.assertIsNone(app.desktop.state)
+            calls=app.vision.verified.call_count
+            observe(self.scene(1,None))
+            self.assertEqual(app.vision.verified.call_count,calls)
+            self.assertIsNone(app.desktop.state)
+            observe(self.scene(1))
+            self.assertIsNotNone(app.desktop.state)
+            observe(self.scene(1))
+            returned=self.scene(1,False)
+            returned[0].track=3
+            observe(returned)
+            with patch.object(watch,"annotate",wraps=annotate) as draw:
+                observe(returned)
+                self.assertEqual(draw.call_args.args[2:],(3,"Owner"))
+                self.assertEqual(draw.call_args.kwargs["gazes"],{})
+            self.assertIsNone(app.desktop.state)
+            observe(self.scene(0))
+            self.assertIsNotNone(app.desktop.state)
+            stranger=self.scene(1,True)
+            stranger[0].track=2
+            observe(stranger)
+            observe(stranger)
+            self.assertIsNotNone(app.desktop.state)
+            observe(solo)
+            observe(solo)
+            self.assertIsNone(app.desktop.state)
+            api.assert_not_called()
+
+    def test_only_a_stranger_looking_triggers_at_start(self):
+        with self.guard() as (app,observe,api):
+            stranger=self.scene(1,False)
+            stranger[0].track=2
+            observe(stranger)
+            observe(stranger)
+            self.assertIsNone(app.desktop.state)
+            looking=self.scene(1,True)
+            looking[0].track=2
+            observe(looking,.3)
+            self.assertIsNotNone(app.desktop.state)
+            api.assert_not_called()
+
+    def test_only_owner_departure_hides_when_bystander_option_is_off(self):
+        with self.guard() as (app,observe,api):
+            app.hide_on_bystander.set(False)
+            pair=self.scene(2,False,True)
+            observe(pair)
+            observe(pair)
+            self.assertIsNone(app.desktop.state)
+            self.assertEqual(app.preview_gazes,{2:True})
+            app.cam.latest=None
+            app.update()
+            self.assertIsNone(app.desktop.state)
+            observe(pair)
+            observe(pair)
+            stranger=self.scene(2,True)
+            stranger[0].track=2
+            observe(stranger)  # The owner may still be the second detected body.
+            observe(stranger)
+            self.assertIsNone(app.desktop.state)
+            stranger.count=1
+            observe(stranger)
+            self.assertIsNotNone(app.desktop.state)
+            observe(pair)
+            observe(pair)
+            self.assertIsNone(app.desktop.state)
+            observe(self.scene(0))
+            self.assertIsNotNone(app.desktop.state)
+            api.assert_not_called()
+
+    @contextmanager
+    def guard(self,key=""):
         root=tk.Tk()
         with patch.object(watch.Panel,"connect"),patch.object(watch.Panel,"tick"):
             app=watch.Panel(root)
-        now=[100.]
-        requests_sent=[]
-        seat_checks=[]
+        now=100.
         frame=np.zeros((64,64,3),np.uint8)
-        solo=self.scene(1,True)
-        app.cam=Mock(latest=(now[0],frame,solo))
+        app.cam=Mock(latest=(now,frame,self.scene(0)))
         app.desktop=Mock(state=None)
         app.desktop.hide.side_effect=lambda:setattr(app.desktop,"state",{})
         app.desktop.restore.side_effect=lambda:setattr(app.desktop,"state",None)
@@ -121,102 +188,23 @@ class Checks(unittest.TestCase):
         app.vision.verified.side_effect=lambda first,last,track: (
             track!=2 if any(face.track==track for face in first[2]) else None)
         app.vision.observer.gaze_at_screen.side_effect=lambda frame,face:face.looking
-        app.key="dummy"
-        app.owner_name="测试本人"
+        app.key=key
+        app.owner_name="Owner"
         app.awaiting_frame=False
 
-        def submit(frame,label=None):
-            result=Future()
-            (seat_checks if label is None else requests_sent).append(result)
-            return result
-
         def observe(scene,elapsed=.1):
-            now[0]+=elapsed
-            app.cam.latest=(now[0],frame,scene)
+            nonlocal now
+            now+=elapsed
+            app.cam.latest=(now,frame,scene)
             app.update()
 
         try:
-            with patch.object(app.shortcut,"ok",True),patch.object(watch.time,"monotonic",side_effect=lambda:now[0]),patch.object(watch,"show_dialog",return_value=True),patch.object(app,"submit_review",side_effect=submit):
+            with patch.object(app.shortcut,"ok",True),patch.object(watch.time,"monotonic",side_effect=lambda:now),patch.object(watch,"show_dialog",return_value=True),patch("vision.requests.post",side_effect=AssertionError("Guard contacted the API")) as api:
                 app.start()
-                solo=self.scene(1,False)
-                observe(solo)
-                observe(solo)
-                self.assertTrue(app.armed)
-                self.assertIsNone(app.desktop.state)
-                calls=app.vision.verified.call_count
-                observe(self.scene(1,None))
-                self.assertIsNone(app.desktop.state)
-                self.assertEqual(app.vision.verified.call_count,calls)
-                app.vision.observer.gaze_at_screen.assert_not_called()
-                observe(self.scene(1))  # Body count stays at one after a hand covers the face.
-                self.assertIsNotNone(app.desktop.state)
-                self.assertEqual(len(seat_checks),1)
-                seat_checks[0].set_result(('{"seat":"occupied"}',18))
-                observe(self.scene(1))
-                self.assertIn("座位仍有人",app.status.get())
-                self.assertIsNotNone(app.desktop.state)
-                self.assertEqual(len(seat_checks),1)
-                returned=self.scene(1,False)
-                returned[0].track=3
-                observe(returned)
-                self.assertIsNotNone(app.desktop.state)
-                with patch.object(watch,"annotate",wraps=annotate) as draw:
-                    observe(returned)
-                    self.assertEqual(draw.call_args.args[2:],(3,"测试本人"))
-                self.assertIsNone(app.desktop.state)
-                observe(self.scene(0))
-                self.assertIsNotNone(app.desktop.state)
-                self.assertEqual(len(seat_checks),2)
-                observe(solo,.01)
-                observe(solo,.01)
-                self.assertIsNone(app.desktop.state)
-                seat_checks[1].set_result(('{"seat":"empty"}',7))
-                observe(solo)
-                self.assertNotIn("座位无人",app.status.get())
-                self.assertIsNone(app.desktop.state)
-                self.assertFalse(requests_sent)
-                pair=self.scene(2,False,True)
-                observe(pair)
-                self.assertIsNone(app.desktop.state)
-                observe(pair,elapsed=1.1)
-                requests_sent.pop().set_result(('{"people":2,"other_viewers":["F2"],"uncertain":false}',0))
-                observe(pair)
-                observe(pair)
-                self.assertIsNotNone(app.desktop.state)
-                observe(solo,.01)
-                self.assertIsNone(app.desktop.state)
-                pair=self.scene(2,False,False)
-                observe(pair)
-                observe(pair,elapsed=1.1)
-                self.assertEqual(len(requests_sent),1)
-                self.assertIsNone(app.desktop.state)
-                observe(solo,.01)  # A slow group request cannot delay a sole owner.
-                self.assertIsNone(app.desktop.state)
-                requests_sent[0].set_result(('{"people":2,"other_viewers":["F2"],"uncertain":false}',25))
-                observe(solo)
-                self.assertEqual(app.tokens,50)
-                self.assertIsNone(app.desktop.state)
-                observe(pair)
-                observe(pair,elapsed=1.1)
-                requests_sent[1].set_result(('{"people":2,"other_viewers":[],"uncertain":false}',20))
-                observe(pair)
-                observe(pair)
-                self.assertIsNone(app.desktop.state)
-                calls=app.vision.verified.call_count
-                observe(self.scene(2,None,True))
-                self.assertEqual(app.vision.verified.call_count,calls)
-                self.assertEqual(len(requests_sent),2)
-                observe(self.scene(0))
-                self.assertIsNotNone(app.desktop.state)
-                seat_checks[-1].set_result(('{"seat":"empty"}',10))
-                observe(self.scene(0))
-                self.assertIn("座位无人",app.status.get())
-                stranger=self.scene(1,False)
-                stranger[0].track=2
-                observe(stranger)
-                observe(stranger)
-                self.assertIsNotNone(app.desktop.state)
-        finally:app.close()
+                self.assertTrue(app.active)
+                yield app,observe,api
+        finally:
+            app.close()
 
     def scene(self, count, *looks):
         scene = Scene(SimpleNamespace(track=i + 1, looking=look, box=(0, 0, 20, 20))
@@ -234,10 +222,10 @@ class Checks(unittest.TestCase):
 
     def test_group_reply(self):
         pair=self.scene(2,False,False)
-        for n,others,uncertain,expected in [(2,[],False,False),(1,[],False,None),
-                (2,["F2"],False,True),(2,[],True,None),(2,["unknown"],False,None),
+        for n,others,uncertain,expected in [(2,[],False,set()),(1,[],False,None),
+                (2,["F2"],False,{2}),(2,[],True,None),(2,["unknown"],False,None),
                 (2,["F1"],False,None)]:
-            self.assertIs(other_people_watching(json.dumps(dict(people=n,other_viewers=others,uncertain=uncertain)),pair,1),expected)
+            self.assertEqual(confirmed_viewer_tracks(json.dumps(dict(people=n,other_viewers=others,uncertain=uncertain)),pair,1),expected)
 
     def test_model_and_api(self):
         vision=Vision()
@@ -248,8 +236,14 @@ class Checks(unittest.TestCase):
         raw='{"people":0,"viewers":[],"uncertain":false}'
         response=Mock();response.json.return_value={"choices":[{"message":{"content":raw}}],"usage":{"total_tokens":123}}
         with patch("vision.requests.post",return_value=response) as fake:
-            self.assertEqual(cloud("dummy",blank,"F1"),(raw,123))
-            self.assertIn("data:image/jpeg;base64,",fake.call_args.kwargs["json"]["messages"][0]["content"][1]["image_url"]["url"])
+            previous=np.full_like(blank,255)
+            self.assertEqual(cloud("dummy",blank,"F1",previous),(raw,123))
+            parts=fake.call_args.kwargs["json"]["messages"][0]["content"]
+            self.assertEqual([part["type"] for part in parts],["text","image_url","image_url"])
+            self.assertIn("turning",parts[0]["text"])
+            self.assertIn("screen directly below",parts[0]["text"])
+            self.assertNotEqual(parts[1]["image_url"],parts[2]["image_url"])
+            self.assertIn("data:image/jpeg;base64,",parts[2]["image_url"]["url"])
             self.assertEqual(cloud("dummy",blank),(raw,123))
             prompt=fake.call_args.kwargs["json"]["messages"][0]["content"][0]["text"]
             self.assertIn("occupied, empty, or uncertain",prompt)
@@ -296,12 +290,24 @@ class Checks(unittest.TestCase):
         finally:panel.close()
 
     def test_startup_requests_admin_only_after_consent(self):
-        with patch.object(watch,"show_dialog",side_effect=[False,True]),patch.object(watch.win32api,"ShellExecute") as launch:
-            watch.request_admin()
-            launch.assert_not_called()
-            watch.request_admin()
-            self.assertEqual(launch.call_args.args[1],"runas")
-            self.assertIn("watch.py",launch.call_args.args[3])
+        with tempfile.TemporaryDirectory(dir=sandbox.name) as directory:
+            root=Path(directory)
+            exe=root/"build/app/DesktopWatch/DesktopWatch.exe"
+            exe.parent.mkdir(parents=True)
+            exe.touch()
+            with patch.object(watch,"ROOT",root),patch.object(watch.sys,"frozen",False,create=True),patch.object(watch,"show_dialog",side_effect=[False,True]),patch.object(watch.win32api,"ShellExecute") as launch:
+                watch.request_admin()
+                launch.assert_not_called()
+                watch.request_admin()
+                self.assertEqual(launch.call_args.args[1:5],("runas",str(exe),"",str(exe.parent)))
+            with patch.object(watch.sys,"frozen",True,create=True),patch.object(watch.sys,"executable",str(exe)),patch.object(watch,"show_dialog",return_value=True),patch.object(watch.win32api,"ShellExecute") as launch:
+                watch.request_admin()
+                self.assertEqual(launch.call_args.args[1:5],("runas",str(exe),"",str(exe.parent)))
+            exe.unlink()
+            with patch.object(watch,"ROOT",root),patch.object(watch.sys,"frozen",False,create=True),patch.object(watch,"show_dialog") as message,patch.object(watch.win32api,"ShellExecute") as launch:
+                watch.request_admin()
+                launch.assert_not_called()
+                self.assertIn("安装",message.call_args.args[2])
 
     def test_dark_confirmation_buttons(self):
         root=tk.Tk()
@@ -325,13 +331,22 @@ class Checks(unittest.TestCase):
 
     def test_panel(self):
         root=tk.Tk()
-        with patch.object(watch.Panel,"connect"),patch.object(watch.Panel,"tick"):
+        path=Path(sandbox.name)/"guard-option-settings.bin"
+        with patch.object(watch.Panel,"connect"),patch.object(watch.Panel,"tick"),patch.object(watch,"SETTINGS",path):
             app=watch.Panel(root)
             root.update()
-            app.plot(time.monotonic())
-            self.assertTrue(len(app.chart.find_all())>0)
-            self.assertEqual(app.chart.cget("background"),watch.SURFACE)
+            form=root.winfo_children()[0]
+            self.assertFalse(any(isinstance(widget,tk.Canvas) for widget in form.winfo_children()))
+            buttons=next(widget for widget in form.winfo_children() if widget.grid_slaves(row=1))
+            option=buttons.grid_slaves(row=1,column=0)[0]
+            self.assertTrue(app.hide_on_bystander.get())
+            option.invoke()
+            self.assertFalse(app.hide_on_bystander.get())
             app.close()
+            app=watch.Panel(tk.Tk())
+            try:
+                self.assertFalse(app.hide_on_bystander.get())
+            finally:app.close()
 
     def test_settings_save_and_close(self):
         from tkinter import ttk
@@ -353,6 +368,7 @@ class Checks(unittest.TestCase):
             self.assertEqual(app.key,"existing-key")
             app.open_settings()
             form=app.settings_window.winfo_children()[0]
+            self.assertNotIn("导入视线校准",[w.cget("text") for w in form.winfo_children() if isinstance(w,ttk.Button)])
             entries=[w for w in form.winfo_children() if isinstance(w,ttk.Entry) and not isinstance(w,ttk.Combobox)]
             self.assertEqual(entries[1].get(),"existing-key")
             entries[0].insert(0,"王小明")

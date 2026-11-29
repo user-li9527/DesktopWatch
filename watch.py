@@ -1,23 +1,26 @@
 import ctypes
+from dataclasses import asdict
+from datetime import datetime
+from io import BytesIO
 import json
-import math
 import os
 import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import Future
 import tkinter as tk
+from uuid import uuid4
+from pathlib import Path
 from tkinter import ttk
 import cv2
-import requests
 from PIL import Image,ImageTk
 import pywintypes
-import win32api,win32con,win32event
+import win32api,win32con,win32event,win32gui
 from camera import Camera,devices
-from desktop import ROOT,DATA,Desktop,recover
-from vision import Vision,annotate,cloud,load,store
-from events import EventGate,other_people_watching,presence
+from desktop import ROOT,DATA,Desktop,atomic,recover
+from vision import Vision,annotate,load,store
+from events import EventGate
+from gaze_review import GazeReview,ReviewSettings
 
 KEY=DATA/"api.bin"
 SETTINGS=DATA/"settings.bin"
@@ -35,7 +38,6 @@ HOTKEY_MODIFIERS={
 HOTKEY_KEYS={key:ord(key) for key in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"}
 HOTKEY_KEYS.update({f"F{i}":0x6f+i for i in range(1,13)})
 DEFAULT_HOTKEY=("Ctrl + Alt","F12")
-GAZE_STABILITY_SECONDS=1.0
 GAZE_SAMPLE_INTERVAL=.25
 
 
@@ -51,6 +53,7 @@ def dark_theme(root):
         icon=ROOT/"packaging"/"DesktopWatch.ico"
     if icon.is_file():
         root.iconbitmap(default=str(icon))
+        root.iconbitmap(str(icon))
     root.configure(background=BACKGROUND)
     root.option_add("*TCombobox*Listbox.background",SURFACE)
     root.option_add("*TCombobox*Listbox.foreground",TEXT)
@@ -61,6 +64,10 @@ def dark_theme(root):
     style.configure(".",background=BACKGROUND,foreground=TEXT,font=("Microsoft YaHei UI",10))
     style.configure("Muted.TLabel",foreground=MUTED)
     style.configure("TEntry",fieldbackground=SURFACE,bordercolor="#414754",insertcolor=TEXT,padding=6)
+    style.configure("TSpinbox",fieldbackground=SURFACE,background=SURFACE,foreground=TEXT,
+                    arrowcolor=TEXT,bordercolor="#414754",lightcolor=SURFACE,darkcolor=SURFACE,
+                    insertcolor=TEXT,selectbackground="#303d47",selectforeground=TEXT,padding=5)
+    style.map("TSpinbox",background=[("pressed","#383f49"),("active","#2a3038")])
     style.configure("TCombobox",fieldbackground=SURFACE,background=SURFACE,
                     bordercolor="#414754",arrowcolor=TEXT,padding=5)
     style.map("TCombobox",fieldbackground=[("readonly",SURFACE)],
@@ -181,16 +188,18 @@ class EmergencyKey(threading.Thread):
 
 class Panel:
     def __init__(self,root):
-        self.root=root;root.title("守屏 · 摄像头隐私守护");root.geometry("740x760");root.minsize(590,680)
+        self.root=root;root.title("守屏 · 摄像头隐私守护");root.geometry("740x570");root.minsize(590,550)
         dark_theme(root)
         self.vision=Vision();self.desktop=Desktop()
-        self.active=False;self.armed=False;self.job=None;self.serial=0;self.pending_enroll=False;self.samples=[];self.good=0
-        self.presence_job=None
-        self.owner_loss=None
-        self.presence_detail=""
+        self.active=False;self.armed=False;self.pending_enroll=False;self.samples=[]
+        self.owner_loss=False;self.owner_seen=False
         self.last_stamp=0.;self.last_watch=0.;self.previous_observation=None
-        self.cam=None;self.tokens=0;self.points=[(0,0)];self.t0=None;self.camera_name=tk.StringVar()
-        self.hint=tk.StringVar();self.status=tk.StringVar(value="尚未开始守护");self.usage=tk.StringVar(value="本次累计 0 tokens")
+        self.preview_gazes={};self.next_preview_gaze=0.
+        self.cam=None;self.camera_name=tk.StringVar()
+        self.hide_on_bystander=tk.BooleanVar(root,value=True)
+        self.review_settings=ReviewSettings();self.review=None
+        self.photo_window=None;self.photo_timer=None
+        self.hint=tk.StringVar();self.status=tk.StringVar(value="尚未开始守护")
         self.settings_window=None
         self.device_choices={}
         self.key,self.owner_name,self.preferred_camera="","",""
@@ -201,6 +210,12 @@ class Panel:
                 self.key=settings.get("api_key","")
                 self.owner_name=settings.get("owner_name","")
                 self.preferred_camera=settings.get("camera","")
+                self.hide_on_bystander.set(settings.get("hide_on_bystander") is not False)
+                saved_review=settings.get("gaze_review",{})
+                if isinstance(saved_review,dict):
+                    try:
+                        self.review_settings=ReviewSettings.parse(**saved_review) if saved_review else ReviewSettings()
+                    except (TypeError,ValueError):pass
                 saved=settings.get("hotkey")
                 if (isinstance(saved,list) and len(saved)==2 and all(isinstance(value,str) for value in saved)
                         and saved[0] in HOTKEY_MODIFIERS and saved[1] in HOTKEY_KEYS):
@@ -217,13 +232,16 @@ class Panel:
         ttk.Label(frm,textvariable=self.hint,wraplength=540).pack(anchor="w",pady=(8,0))
         ttk.Label(frm,textvariable=self.status,font=("Microsoft YaHei UI",12,"bold")).pack(anchor="w",pady=3)
         buttons=ttk.Frame(frm);buttons.pack(fill="x",pady=6)
-        for caption,action in (("录入本人",self.enroll),("开始守护",self.start),("停止并恢复桌面",self.stop)):
+        for column,(caption,action) in enumerate((("录入本人",self.enroll),("开始守护",self.start),("停止并恢复桌面",self.stop))):
             style="Primary.TButton" if action==self.start else "TButton"
-            ttk.Button(buttons,text=caption,command=action,style=style).pack(side="left",padx=(0,6))
+            ttk.Button(buttons,text=caption,command=action,style=style).grid(row=0,column=column,sticky="w",padx=(0,6))
+        ttk.Checkbutton(buttons,text="检测到非本人注视时返回桌面",variable=self.hide_on_bystander,
+                        command=self.remember_guard_option).grid(row=1,column=0,columnspan=3,sticky="w",pady=(8,0))
         self.recovery_hint=tk.StringVar(root)
         ttk.Label(frm,textvariable=self.recovery_hint,style="Muted.TLabel").pack(anchor="w")
-        ttk.Label(frm,textvariable=self.usage).pack(anchor="w",pady=(10,4))
-        self.chart=tk.Canvas(frm,height=100,bg=SURFACE,highlightthickness=0);self.chart.pack(fill="both",expand=True)
+        self.review_note=tk.StringVar(root,value="DeepSeek 复核已关闭")
+        ttk.Label(frm,textvariable=self.review_note,wraplength=540).pack(anchor="w",pady=(10,4))
+        if self.review_settings.enabled:self.review_note.set("DeepSeek 复核将在开始守护后启用")
         self.hint.set("已载入本人特征" if self.vision.refs is not None else "首次使用：正对摄像头，点击「录入本人」")
         self.shortcut=EmergencyKey(shortcut)
         self.show_shortcut()
@@ -236,6 +254,17 @@ class Panel:
             self.recovery_hint.set(f"停止守护并恢复桌面：{self.shortcut.label}")
         else:
             self.recovery_hint.set(f"{self.shortcut.label} 不可用，请在「设置」中更换组合。")
+
+    def write_settings(self,settings):
+        values={"gaze_review":asdict(self.review_settings),**settings,"hide_on_bystander":self.hide_on_bystander.get()}
+        store(SETTINGS,json.dumps(values,ensure_ascii=False).encode("utf-8"))
+
+    def remember_guard_option(self):
+        try:
+            self.write_settings({"owner_name":self.owner_name,"api_key":self.key,
+                                 "camera":self.preferred_camera,"hotkey":list(self.shortcut.combo)})
+        except (OSError,pywintypes.error):
+            show_dialog(self.root,"未保存选项","本次运行已应用该选项。保存失败，重新打开守屏后会恢复原设置。")
 
     def open_settings(self):
         if self.settings_window is not None and self.settings_window.winfo_exists():
@@ -267,6 +296,17 @@ class Panel:
             row=3,column=1,sticky="ew",pady=6)
         ttk.Combobox(form,textvariable=shortcut_key,values=list(HOTKEY_KEYS),width=8,state="readonly").grid(
             row=3,column=2,sticky="ew",padx=(8,0))
+        review_enabled=tk.BooleanVar(window,value=self.review_settings.enabled)
+        ttk.Checkbutton(form,text="启用 DeepSeek 注视复核与拍照",variable=review_enabled).grid(
+            row=4,column=0,columnspan=3,sticky="w",pady=(12,6))
+        durations=[]
+        for row,(label,value) in enumerate((("观察时段（秒）",self.review_settings.window),
+                                            ("累计注视门槛（秒）",self.review_settings.threshold),
+                                            ("照片全屏时长（秒）",self.review_settings.display)),5):
+            duration=tk.StringVar(window,value=str(value))
+            durations.append(duration)
+            ttk.Label(form,text=label).grid(row=row,column=0,sticky="w",padx=(0,14),pady=3)
+            ttk.Spinbox(form,textvariable=duration,from_=.5,to=60,increment=.5,width=8).grid(row=row,column=1,sticky="w")
         status=tk.StringVar(window)
 
         def reconnect():
@@ -279,6 +319,14 @@ class Panel:
 
         def save():
             selected_name=name.get().strip()
+            try:
+                review=ReviewSettings.parse(review_enabled.get(),*(item.get() for item in durations))
+            except ValueError:
+                status.set("请填写有效的秒数：观察时段 2–60，门槛至少 0.5 且短于观察时段，全屏时长 1–60。")
+                return
+            if review.enabled and not key.get().strip():
+                status.set("启用 DeepSeek 复核时请填写 API Key。")
+                return
             if len(selected_name)>32:
                 status.set("用户姓名最多 32 个字符。")
                 return
@@ -300,8 +348,8 @@ class Panel:
                     status.set("摄像头暂时无法切换，请稍后重试。")
                     return
                 settings={"owner_name":selected_name,"api_key":key.get().strip(),
-                          "camera":self.camera_name.get(),"hotkey":list(combo)}
-                store(SETTINGS,json.dumps(settings,ensure_ascii=False).encode("utf-8"))
+                          "camera":self.camera_name.get(),"hotkey":list(combo),"gaze_review":asdict(review)}
+                self.write_settings(settings)
                 if candidate is not None:
                     self.shortcut=candidate
                     candidate=None
@@ -315,16 +363,19 @@ class Panel:
             finally:
                 if candidate is not None:candidate.finish()
             self.owner_name=settings["owner_name"]
+            review_changed=review!=self.review_settings or self.key!=settings["api_key"]
             self.key=settings["api_key"]
+            self.review_settings=review
             self.preferred_camera=settings["camera"]
+            if review_changed:self.reset_review()
             window.destroy()
 
         ttk.Button(form,text="重新连接",command=reconnect).grid(row=2,column=2,padx=(8,0))
-        ttk.Label(form,textvariable=self.hint,style="Muted.TLabel",wraplength=410).grid(row=4,columnspan=3,sticky="w",pady=(8,0))
-        ttk.Label(form,textvariable=status,wraplength=410).grid(row=5,columnspan=3,sticky="w",pady=(4,0))
-        if self.active:
-            status.set("API Key 在下次开始守护时生效。")
-        ttk.Button(form,text="保存",style="Primary.TButton",command=save).grid(row=6,columnspan=3,sticky="e",pady=(12,0))
+        ttk.Label(form,text="达到门槛后会向 DeepSeek 发送该旁人的人脸样本。复核通过后，照片仅保存在本机。",
+                  style="Muted.TLabel",wraplength=410).grid(row=8,columnspan=3,sticky="w",pady=(8,0))
+        ttk.Label(form,textvariable=self.hint,style="Muted.TLabel",wraplength=410).grid(row=9,columnspan=3,sticky="w",pady=(8,0))
+        ttk.Label(form,textvariable=status,wraplength=410).grid(row=10,columnspan=3,sticky="w",pady=(4,0))
+        ttk.Button(form,text="保存",style="Primary.TButton",command=save).grid(row=11,column=2,sticky="e",pady=(12,0))
         window.bind("<Escape>",lambda event:window.destroy())
         dark_titlebar(window)
 
@@ -349,25 +400,30 @@ class Panel:
         self.hint.set("请独自面向镜头，缓慢左右转头，保持光线充足")
     def start(self):
         if self.active:return
-        if not self.shortcut.ok or not self.key or self.vision.refs is None or self.pending_enroll or not self.cam or not self.cam.latest or time.monotonic()-self.cam.latest[0]>=1.5:
-            show_dialog(self.root,"开始条件","请确认应急快捷键可用、摄像头已连接并完成本人录入。API Key 可在右上角的「设置」填写。");return
-        if not show_dialog(self.root,"开始守护","请让摄像头看清本人的脸。单人时在本机核验身份。识别不到已确认的本人时，会发送一帧给 DeepSeek 检查座位；多人时，每次视线稳定后最多发送两帧进行复核。"+f"{self.shortcut.label} 可随时停止并恢复。",cancel="取消"):return
+        if not self.shortcut.ok or self.vision.refs is None or self.pending_enroll or not self.cam or not self.cam.latest or time.monotonic()-self.cam.latest[0]>=1.5:
+            show_dialog(self.root,"开始条件","请确认应急快捷键可用、摄像头已连接并完成本人录入。");return
+        rule=("检测到本人离开或旁人朝屏幕方向看时，守屏会返回桌面。" if self.hide_on_bystander.get()
+              else "检测到本人离开时，守屏会返回桌面。")
+        if self.review_settings.enabled and self.key:
+            rule+=" 达到注视门槛后，会向 DeepSeek 发送该旁人的人脸样本。复核通过后会在本机保存并全屏显示照片。"
+        if not show_dialog(self.root,"开始守护","请让摄像头看清本人的脸。"+rule+f"{self.shortcut.label} 可随时停止并恢复。",cancel="取消"):return
         shot=self.cam.latest
         if shot is None or time.monotonic()-shot[0]>=1.5:
             show_dialog(self.root,"摄像头已断开","请在「设置」中重新连接摄像头。")
             return
-        self.session_key=self.key
-        self.serial+=1;self.gate=EventGate();self.active=True;self.vision.monitoring=True;self.last_stamp=shot[0]
+        self.gate=EventGate();self.active=True;self.vision.monitoring=True;self.last_stamp=shot[0]
         self.previous_observation=None
-        self.t0=time.monotonic();self.tokens=0;self.points=[(0,0)];self.usage.set("本次累计 0 tokens")
+        self.preview_gazes={};self.next_preview_gaze=0.
         self.armed=False
-        self.owner_loss=None
+        self.owner_loss=False;self.owner_seen=False
+        self.reset_review()
         self.status.set("启动自检 · 请让摄像头看清本人的脸，桌面仍可见")
     def stop(self,reason=""):
-        self.serial+=1;self.active=False;self.vision.monitoring=False;self.t0=None;self.good=0;self.desktop.restore()
+        self.active=False;self.vision.monitoring=False;self.desktop.restore()
         self.armed=False
-        self.owner_loss=None
-        self.status.set(reason or "已停止云端检测，桌面已恢复")
+        self.owner_loss=False;self.owner_seen=False
+        self.reset_review()
+        self.status.set(reason or "已停止守护，桌面已恢复")
     def close(self):
         self.root.after_cancel(self.tick_id)
         try:
@@ -377,150 +433,129 @@ class Panel:
             self.shortcut.finish()
             self.root.destroy()
 
-    def submit_review(self,frame,label=None):
-        result=Future()
-        key=self.session_key
-
-        def review():
-            try:
-                result.set_result(cloud(key,frame,label))
-            except Exception as exc:
-                result.set_exception(exc)
-
-        threading.Thread(target=review,name="DeepSeek review",daemon=True).start()
-        return result
     def tick(self):
         try:self.update()
         except Exception as e:
-            self.good=0;self.status.set("检测异常："+str(e)[:150])
-            if self.armed:self.desktop.hide()
+            self.status.set("检测异常："+str(e)[:150])
+            if self.armed and self.hide_on_bystander.get():self.desktop.hide()
             elif self.active:self.stop("启动自检失败 · "+str(e)[:100])
         self.tick_id=self.root.after(100,self.tick)
     def consider_event(self,previous,shot):
         gate=self.gate
-        scene=shot[2]
-        if not scene or previous is None:
+        stamp,_,scene=shot
+        if gate.owner is not None or previous is None or not scene or stamp<gate.retry_at:
             return
-        if gate.review_track is not None:
-            self.review_gaze(shot)
+        matches=[(face.track,self.vision.verified(previous,shot,face.track)) for face in scene]
+        gate.known_others.update(track for track,matched in matches if matched is False)
+        owners=[track for track,matched in matches if matched is True]
+        if len(owners)==1:
+            gate.owner=owners[0]
             return
-        if gate.used or shot[0]<gate.retry_at or (gate.count>1 and self.job is not None):
-            return
-        matches=[(face,self.vision.verified(previous,shot,face.track)) for face in scene]
-        owners=[face for face,matched in matches if matched]
-        if len(owners)!=1:
-            if any(matched is None for _,matched in matches):
-                gate.detail="等待两帧清晰人脸"
-                return
-            gate.local_failures+=1
-            gate.used=gate.local_failures>=3
-            gate.retry_at=shot[0]+.8
-            gate.detail="人脸与本人样本不匹配" if gate.used else "请正对镜头，正在重新核验"
-            return
-        owner=owners[0]
-        if gate.count==1:
-            gate.used=True
-            gate.owner=owner.track
-            gate.detail="本人已确认"
-            return
-        gate.review_track=owner.track
-        self.review_gaze(shot)
-
-    def review_gaze(self,shot):
-        gate=self.gate
-        stamp,frame,scene=shot
-        if stamp<gate.next_gaze_check:
-            return
-        gazes=tuple(self.vision.observer.gaze_at_screen(frame,face)
-                    for face in sorted(scene,key=lambda face:face.track) if face.track!=gate.review_track)
-        gate.next_gaze_check=stamp+GAZE_SAMPLE_INTERVAL
-        if gate.gazes!=gazes:
-            gate.gazes=gazes
-            gate.gaze_started_at=stamp
-            gate.version+=1
-            gate.used=False
-            gate.requests=0
-            gate.retry_at=0
-            gate.detail=f"等待其他人的视线稳定（{GAZE_STABILITY_SECONDS:g} 秒）"
-        if (gate.used or self.job is not None or stamp<gate.retry_at
-                or stamp-gate.gaze_started_at<GAZE_STABILITY_SECONDS):
-            return
-        gate.used=True
-        gate.requests+=1
-        gate.detail="正在复核其他人的视线"
-        self.sent_session=self.t0
-        self.sent_serial=self.serial
-        self.sent_version=gate.version
-        self.sent_event=gate.event
-        self.sent_track=gate.review_track
-        self.sent_shot=shot
-        label=next(f"F{i}" for i,face in enumerate(scene,start=1) if face.track==gate.review_track)
-        self.job=self.submit_review(annotate(frame,scene),label)
-
-    def retry_review(self,reason,now,permanent=False):
-        gate=self.gate
-        gate.used=permanent or gate.requests>=2
-        gate.retry_at=now+1
-        gate.detail=reason+(" · 本轮复核结束" if gate.used else " · 将用新画面重试")
-
-    def record_usage(self,now,usage):
-        if type(usage)==int:
-            self.tokens+=usage
-            self.points.append((now-self.t0,self.tokens))
-            self.usage.set("本次累计 %d tokens"%self.tokens)
+        if any(matched is None for _,matched in matches):
+            gate.detail="等待两帧清晰人脸"
         else:
-            self.usage.set("本次已报告 %d tokens · 此请求未报告用量"%self.tokens)
+            gate.retry_at=stamp+.8
+            gate.detail="等待确认本人"
 
-    def begin_owner_loss(self):
-        if self.owner_loss is None:
-            self.owner_loss=object()
-            self.presence_detail=""
-
-    def finish_presence_review(self,now,fresh):
-        job,session,loss=self.presence_job
-        self.presence_job=None
-        if not self.active or session!=self.t0:
-            return
-        try:
-            reply,usage=job.result()
-            self.record_usage(now,usage)
-            if loss is self.owner_loss and fresh:
-                self.presence_detail={
-                    "occupied":"DeepSeek：座位仍有人",
-                    "empty":"DeepSeek：座位无人",
-                    "uncertain":"DeepSeek：无法确认座位状态",
-                }[presence(reply)]
-        except (requests.RequestException,ValueError,KeyError,TypeError,IndexError,AttributeError):
-            if loss is self.owner_loss:
-                self.presence_detail="DeepSeek 座位复核失败"
-
-    def finish_review(self,now,fresh):
-        job,self.job=self.job,None
+    def preview_gaze_states(self,stamp,frame,faces):
         gate=self.gate
-        current=(self.sent_serial==self.serial and self.sent_event==gate.event
-                 and self.sent_version==gate.version)
+        bystanders={face.track:face for face in faces if face.track!=gate.owner
+                    and (gate.owner is not None or face.track in gate.known_others)}
+        if stamp>=self.next_preview_gaze or bystanders.keys()!=self.preview_gazes.keys():
+            self.preview_gazes={track:self.vision.observer.gaze_at_screen(frame,face)
+                                for track,face in bystanders.items()}
+            self.next_preview_gaze=stamp+GAZE_SAMPLE_INTERVAL
+        return self.preview_gazes
+
+    def reset_review(self):
+        self.close_photo()
+        self.review=None
+        if self.active and self.review_settings.enabled and self.key:
+            self.review=GazeReview(self.review_settings,self.key)
+            self.review_note.set("正在本机累计旁人注视时间")
+        else:
+            self.review_note.set("DeepSeek 复核未运行" if self.review_settings.enabled else "DeepSeek 复核已关闭")
+
+    def close_photo(self):
+        if self.photo_timer is not None:
+            self.root.after_cancel(self.photo_timer)
+            self.photo_timer=None
+        if self.photo_window is not None:
+            self.photo_window.destroy()
+            self.photo_window=None
+            self.desktop.excluded_window=None
+
+    def show_photo(self,jpeg):
+        directory=DATA/"gaze-photos"
+        directory.mkdir(exist_ok=True)
+        path=directory/(datetime.now().strftime("%Y%m%d-%H%M%S-")+uuid4().hex[:8]+".jpg")
+        atomic(path,jpeg)
+        self.close_photo()
+        display=tk.Toplevel(self.root)
+        display.configure(bg="black")
+        display.title("守屏 · 已确认注视")
+        display.attributes("-fullscreen",True)
+        display.attributes("-topmost",True)
+        image=Image.open(BytesIO(jpeg))
+        scale=min(display.winfo_screenwidth()/image.width,(display.winfo_screenheight()-60)/image.height)
+        image=image.resize((max(1,int(image.width*scale)),max(1,int(image.height*scale))),Image.Resampling.LANCZOS)
+        display.photo=ImageTk.PhotoImage(image)
+        ttk.Button(display,text="关闭照片（Esc）",command=self.close_photo).pack(side="bottom",pady=8)
+        tk.Label(display,image=display.photo,bg="black").pack(fill="both",expand=True)
+        display.bind("<Escape>",lambda event:self.close_photo())
+        display.protocol("WM_DELETE_WINDOW",self.close_photo)
+        self.photo_window=display
+        display.update_idletasks()
+        self.desktop.excluded_window=win32gui.GetParent(display.winfo_id())
+        display.focus_set()
+        self.photo_timer=self.root.after(round(self.review_settings.display*1000),self.close_photo)
+        self.review_note.set(f"已保存注视照片 · {path.name}")
+
+    def finish_gaze_review(self):
         try:
-            reply,usage=job.result()
-            if self.sent_session==self.t0:
-                self.record_usage(now,usage)
-            if not current:return
-            if not fresh or now-self.sent_shot[0]>22:
-                self.retry_review("画面中的人员已变化或回复超时",now)
-                return
-            watching=other_people_watching(reply,self.sent_shot[2],self.sent_track)
-            if watching is None:
-                self.retry_review("云端未确认人数或注视方向",now)
-                return
-            gate.other_viewers=watching
-            gate.owner=None if watching else self.sent_track
-            gate.detail="其他人正在注视屏幕" if watching else "确认其他人未注视屏幕"
-        except requests.HTTPError as exc:
-            if current:
-                code=exc.response.status_code if exc.response is not None else 0
-                reason={401:"API Key 无效",402:"DeepSeek 余额不足",403:"API 访问被拒绝",429:"DeepSeek 请求限流"}.get(code,"DeepSeek 请求失败")
-                self.retry_review(f"{reason}（HTTP {code}）",now,400<=code<500 and code not in (408,429))
-        except (requests.RequestException,ValueError,KeyError,TypeError,IndexError,AttributeError):
-            if current:self.retry_review("云端连接失败或回复格式异常",now)
+            result=self.review.result()
+            if result is None:return
+            confirmed,jpeg,usage=result
+            if confirmed:
+                self.show_photo(jpeg)
+            else:
+                self.review_note.set("DeepSeek 复核后，累计注视未超过门槛")
+            if type(usage) is int:
+                self.review_note.set(self.review_note.get()+f" · {usage} tokens")
+        except Exception:
+            self.review_note.set("DeepSeek 复核或照片保存失败，请检查 API Key、网络和本机文件权限。")
+
+    def apply_guard(self,gazes):
+        gate=self.gate
+        if gate.owner is not None:
+            self.owner_loss=False
+            self.armed=True;self.owner_seen=True
+        if not self.hide_on_bystander.get():
+            if gate.owner is not None or not self.owner_seen:
+                if self.desktop.state is not None:self.desktop.restore()
+                return "守护中 · 本人已验证" if gate.owner is not None else "等待核验本人"
+            # A body without a verified face may still be the owner.
+            if gate.count==len(gate.known_others):
+                if self.desktop.state is None:self.desktop.hide()
+                return "检测到本人已离开"
+            return "等待确认本人是否离开"
+        if gate.owner is not None:
+            others=[watching for track,watching in gazes.items() if track!=gate.owner]
+            if any(watching is True for watching in others):
+                if self.desktop.state is None:self.desktop.hide()
+                return "本地检测到旁人注视屏幕"
+            if len(others)==gate.count-1 and all(watching is False for watching in others):
+                if self.desktop.state is not None:self.desktop.restore()
+                return "守护中 · 本人已验证" + (" · 旁人未注视" if others else "")
+            return "本人已验证 · 旁人视线待确认"
+        outsider_looking=any(gazes.get(track) is True for track in gate.known_others)
+        self.armed=self.armed or outsider_looking
+        if self.armed and (outsider_looking or self.owner_loss or gate.count==0):
+            if self.desktop.state is None:self.desktop.hide()
+        if outsider_looking:return "本地检测到旁人注视屏幕"
+        if gate.count==0:return "无人"
+        if self.owner_loss:return "等待重新确认本人"
+        return gate.detail or "等待核验本人"
 
     def update(self):
         if self.shortcut.pressed.is_set():
@@ -530,8 +565,6 @@ class Panel:
         if self.cam is None:return
         shot=self.cam.latest
         fresh=shot is not None and now-shot[0]<1.5
-        if self.presence_job is not None and self.presence_job[0].done():
-            self.finish_presence_review(now,fresh)
         if fresh and shot[0]!=self.last_stamp:
             if self.awaiting_frame:
                 self.hint.set("已连接 "+self.camera_name.get()+("，可以开始检测" if self.vision.refs is not None else "，请点击「录入本人」"))
@@ -546,68 +579,46 @@ class Panel:
                         self.vision.enroll(self.samples);self.pending_enroll=False;self.hint.set("本人录入完成，已加密保存")
                     else:self.hint.set("录入 %d / 8：保持清晰并略微转头"%len(self.samples))
                 else:self.hint.set("请让本人单独靠近镜头并保持清晰")
+            owner_track=None
+            gazes=None
             if self.active:
-                gate=self.gate
                 previous=self.previous_observation
                 self.previous_observation=shot
-                if gate.observe(faces,recovering=self.owner_loss is not None):
-                    self.begin_owner_loss()
-                if gate.count>1:
-                    self.armed=True
-                if self.owner_loss is not None and not self.presence_detail and self.presence_job is None:
-                    self.presence_job=(self.submit_review(frame),self.t0,self.owner_loss)
-                    self.presence_detail="DeepSeek 正在复核座位"
+                if self.gate.observe(faces,recovering=self.owner_loss):
+                    self.owner_loss=True
                 self.consider_event(previous,shot)
-                if gate.owner is not None:
-                    self.owner_loss=None
-                    self.armed=True
-                    if self.desktop.state is not None:self.desktop.restore()
-                    detail="守护中 · 本人已验证"
-                    if gate.count>1:detail+=" · "+gate.detail
-                else:
-                    should_hide=(gate.count<=1 or self.owner_loss is not None
-                                 or gate.other_viewers or gate.local_failures>=3)
-                    if self.armed and should_hide and self.desktop.state is None:self.desktop.hide()
-                    if self.owner_loss is not None:
-                        detail=(self.presence_detail or "等待座位复核")+" · 等待重新确认本人"
-                    else:
-                        detail="无人" if not gate.count else gate.detail or "等待核验本人"
+                gazes=self.preview_gaze_states(stamp,frame,faces)
+                if self.review is not None:
+                    pending=self.review.pending is not None
+                    self.review.observe(stamp,frame,faces,gazes,displaying=self.photo_window is not None)
+                    if not pending and self.review.pending is not None:
+                        self.review_note.set("已达到注视门槛 · DeepSeek 正在复核")
+                detail=self.apply_guard(gazes)
+                owner_track=self.gate.owner
                 prefix="" if self.armed else "启动自检 · "
                 self.status.set(prefix+"本地人数 %d · %s"%(faces.count,detail))
-            owner_track=self.gate.owner if self.active else None
-            picture=annotate(frame,faces,owner_track,self.owner_name)
+            picture=annotate(frame,faces,owner_track,self.owner_name,gazes=gazes)
             image=Image.fromarray(cv2.cvtColor(picture,cv2.COLOR_BGR2RGB));image.thumbnail((480,320))
             self.photo=ImageTk.PhotoImage(image);self.preview.configure(image=self.photo)
         if not fresh:
             self.previous_observation=None
             self.preview.configure(image="");self.hint.set(self.cam.error if shot is None else "摄像头画面超时")
             if self.active:
-                if self.armed and self.desktop.state is None:self.desktop.hide()
-                if self.gate.owner is not None:self.begin_owner_loss()
+                if self.armed and self.hide_on_bystander.get() and self.desktop.state is None:self.desktop.hide()
+                if self.gate.owner is not None:self.owner_loss=True
                 self.status.set("摄像头没有新画面 · "+self.hint.get())
-                if self.gate.count is not None:self.gate=EventGate();self.serial+=1
-        if self.job is not None and self.job.done():
-            if self.active:self.finish_review(now,fresh)
-            else:self.job=None
-        if self.active and not self.armed:
-            finished=self.gate.used and self.job is None and self.gate.owner is None
-            if finished or now-self.t0>50:
-                reason=(self.gate.detail if finished else self.status.get())
-                self.stop("尚未启动守护 · "+reason+"。调整后可重新开始。")
+                if self.gate.count is not None:self.gate=EventGate()
+                self.preview_gazes={};self.next_preview_gaze=0.
+        if self.review is not None:self.finish_gaze_review()
         if now-self.last_watch>.5:
             self.last_watch=now
             if self.armed and self.desktop.state is not None:self.desktop.hide()
-            self.plot(now)
-    def plot(self,now):
-        c=self.chart;c.delete("all");w=max(140,c.winfo_width()-20);h=max(55,c.winfo_height()-26)
-        span=max(10,now-self.t0 if self.t0 is not None else self.points[-1][0])
-        c.create_line(55,8,55,h,w,h,fill="#555f6f")
-        c.create_text(4,10,text=str(self.tokens),anchor="nw",fill=TEXT);c.create_text(55,h+10,text="0 s",fill=MUTED)
-        c.create_text(w,h+10,text="%.0f s"%span,anchor="e",fill=MUTED)
-        pts=[(55+(w-55)*t/span,h-(h-12)*v/max(1,self.tokens)) for t,v in self.points]
-        pts.append((w,pts[-1][1]));c.create_line(*[z for p in pts for z in p],fill=ACCENT,width=2)
 
 def request_admin():
+    target=Path(sys.executable) if getattr(sys,"frozen",False) else ROOT/"build/app/DesktopWatch/DesktopWatch.exe"
+    if not target.is_file():
+        show_dialog(None,"请从守屏应用启动","请使用安装后的「守屏」快捷方式。若要直接运行源码，请先构建守屏，或从已取得管理员权限的终端启动。")
+        return
     approved=show_dialog(
         None,"守屏 · 需要管理员权限",
         "使用守屏时请以管理员身份运行。\n\n点击「是」后，请在 Windows 的权限提示中确认。确认后会直接连接本机摄像头。",
@@ -615,8 +626,7 @@ def request_admin():
     )
     if not approved:return
     try:
-        command=launch_arguments()
-        win32api.ShellExecute(0,"runas",command[0],subprocess.list2cmdline(command[1:]),str(ROOT),win32con.SW_SHOWNORMAL)
+        win32api.ShellExecute(0,"runas",str(target),"",str(target.parent),win32con.SW_SHOWNORMAL)
     except pywintypes.error:
         show_dialog(None,"守屏未启动","未能以管理员身份启动。请重新打开桌面上的「守屏」，并确认 Windows 的权限提示。")
 
@@ -635,6 +645,8 @@ def main():
     if "--watch-parent" in sys.argv:
         handle=win32api.OpenProcess(0x100000,False,int(sys.argv[-1]))
         win32event.WaitForSingleObject(handle,win32event.INFINITE);recover();return
+    if not getattr(sys,"frozen",False):
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(ctypes.c_wchar_p("DesktopWatch.Guard"))
     if not ctypes.windll.shell32.IsUserAnAdmin():
         request_admin()
         return

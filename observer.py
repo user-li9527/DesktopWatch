@@ -67,8 +67,26 @@ class Observer:
         a=crop(*left,size,60);b=crop(*right,size,60)
         if a is None or b is None:return None
         gx,gy,gz=self.gaze({"left_eye_image":a,"right_eye_image":b,"head_pose_angles":angles})[0].reshape(3)
+        if not np.isfinite((gx,gy,gz)).all():return None
         gz=-gz  # Frontal eyes produce a negative depth component in this model.
-        return bool(gz>0 and abs(math.degrees(math.atan2(gx,gz)))<32 and abs(math.degrees(math.atan2(gy,gz)))<34)
+        if gz<=0:return False
+        horizontal=math.degrees(math.atan2(gx,gz))
+        vertical=math.degrees(math.atan2(gy,gz))
+        position=(x+w/2)/frame.shape[1]
+        return self.is_bystander_direction(position,horizontal,vertical)
+
+    def is_bystander_direction(self,position,horizontal,vertical):
+        # The display is below the webcam. The model's vertical axis points up.
+        if not -45<=vertical<=12:
+            return False
+        if .38<=position<=.62:
+            return abs(horizontal)<=18
+        inward=1 if position<.38 else -1
+        if not 8<=inward*horizontal<=42:
+            return False
+        # Estimate the change in direction to the webcam for an off-center observer.
+        offset=math.degrees(math.atan((1-2*position)*math.tan(math.radians(32))))
+        return abs(horizontal-offset)<32
 
     def describe(self,frame,scene):
         bodies=self.bodies(frame)

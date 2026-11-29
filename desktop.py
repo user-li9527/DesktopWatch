@@ -65,7 +65,7 @@ def recover():
     JOURNAL.unlink(missing_ok=True)
 
 class Desktop:
-    def __init__(self): self.state=None
+    def __init__(self): self.state=None;self.excluded_window=None
     def hide(self):
         if self.state is None:
             h=w.GetForegroundWindow()
@@ -73,6 +73,7 @@ class Desktop:
         s=self.state
         apps=[];shell=[]
         for h in tops():
+            if h==self.excluded_window:continue
             try:
                 if not w.IsWindowVisible(h) or w.IsIconic(h):continue
                 if w.GetWindowLong(h,c.GWL_EXSTYLE)&c.WS_EX_TOOLWINDOW:continue
