@@ -2,11 +2,12 @@ import base64
 import json
 import os
 import time
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
 import cv2
 import numpy as np
 import requests
+import pywintypes
 import win32crypt
 from PIL import Image,ImageDraw,ImageFont
 from desktop import ROOT,DATA,atomic
@@ -20,9 +21,26 @@ def load(path):
 class Vision:
     def __init__(self):
         self.det=cv2.FaceDetectorYN.create("onnx",np.fromfile(ROOT/"models/yunet.onnx",np.uint8),[],(640,480),0.82)
-        self.rec=cv2.FaceRecognizerSF.create("onnx",np.fromfile(ROOT/"models/sface_fp32.onnx",np.uint8),[])
-        self.monitoring=False;self.observer=Observer()
-        self.refs=np.frombuffer(load(PROFILE),np.float32).reshape(-1,128) if PROFILE.exists() else None
+        self.monitoring=False
+        self.refs=None
+        self.profile_error=False
+        try:
+            refs=np.frombuffer(load(PROFILE),np.float32).reshape(-1,128)
+            if not len(refs) or not np.isfinite(refs).all():
+                raise ValueError("本人特征无效")
+            self.refs=refs
+        except FileNotFoundError:
+            pass
+        except (ValueError,OSError,pywintypes.error):
+            self.profile_error=True
+
+    @cached_property
+    def rec(self):
+        return cv2.FaceRecognizerSF.create("onnx",np.fromfile(ROOT/"models/sface_fp32.onnx",np.uint8),[])
+
+    @cached_property
+    def observer(self):
+        return Observer()
 
     def inspect(self,frame):
         self.det.setInputSize((frame.shape[1],frame.shape[0]))
@@ -63,6 +81,7 @@ class Vision:
     def enroll(self,samples):
         refs=np.stack(samples).astype(np.float32)
         store(PROFILE,refs.tobytes()); self.refs=refs
+        self.profile_error=False
 
 @lru_cache(maxsize=1)
 def preview_font():

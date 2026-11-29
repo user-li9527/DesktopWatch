@@ -24,6 +24,89 @@ from types import SimpleNamespace
 from contextlib import contextmanager
 
 class Checks(unittest.TestCase):
+    def test_unreadable_saved_profile_allows_new_enrollment(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/"profile.bin"
+            path.write_bytes(b"invalid protected data")
+            with patch("vision.PROFILE",path):
+                vision=Vision()
+                self.assertIsNone(vision.refs)
+                self.assertTrue(vision.profile_error)
+                self.assertEqual(path.read_bytes(),b"invalid protected data")
+                vector=np.full(128,1/np.sqrt(128),dtype=np.float32)
+                vision.enroll([vector]*8)
+                np.testing.assert_equal(Vision().refs,np.stack([vector]*8))
+
+    def test_recovery_process_does_not_load_camera_or_gui(self):
+        import subprocess
+        script="""
+import runpy, sys, os
+from unittest.mock import patch
+sys.argv=['watch.py','--watch-parent',str(os.getpid())]
+with patch('win32event.WaitForSingleObject'):
+    try:
+        runpy.run_path('watch.py',run_name='__main__')
+    except SystemExit as exc:
+        assert not exc.code
+assert not {'cv2','openvino','tkinter'}.intersection(sys.modules)
+"""
+        result=subprocess.run([sys.executable,"-c",script],cwd=watch.ROOT,capture_output=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+
+    def test_preview_only_loads_face_detection(self):
+        with patch("vision.Observer") as observer, patch("vision.cv2.FaceRecognizerSF.create") as recognizer:
+            vision=Vision()
+            frame=np.zeros((64,64,3),np.uint8)
+            vision.inspect(frame)
+            observer.assert_not_called()
+            recognizer.assert_not_called()
+            vision.monitoring=True
+            vision.inspect(frame)
+            vision.inspect(frame)
+            observer.assert_called_once()
+            self.assertEqual(observer.return_value.describe.call_count,2)
+
+    def test_preview_recovers_its_connection_hint(self):
+        with self.guard() as (app,observe,api):
+            app.cam.error="测试断流"
+            app.cam.latest=None
+            app.update()
+            self.assertEqual(app.hint.get(),"测试断流")
+            observe(self.scene(1,False))
+            self.assertIn("已连接",app.hint.get())
+
+    def test_review_skips_encoding_unwatched_samples(self):
+        review=GazeReview(ReviewSettings.parse(True,4,1,2),"dummy")
+        frame=np.zeros((64,64,3),np.uint8)
+        scene=self.scene(1,False)
+        with patch("gaze_review.cv2.imencode",wraps=cv2.imencode) as encode:
+            for i,state in enumerate([True,False,None,True]):
+                review.observe(100+i*.5,frame,scene,{1:state})
+            self.assertEqual(encode.call_count,2)
+            self.assertIsNone(review.pending)
+
+    def test_failed_journal_update_is_retried_before_minimizing(self):
+        root=tk.Tk()
+        root.title("DesktopWatch journal test")
+        root.update()
+        hwnd=desktop.w.GetParent(root.winfo_id())
+        try:
+            with patch.object(desktop,"tops",return_value=[]) as windows, patch.object(desktop,"shell_windows",return_value=[]), patch.object(desktop.w,"GetForegroundWindow",return_value=hwnd):
+                guard=desktop.Desktop()
+                guard.hide()
+                windows.return_value=[hwnd]
+                with patch.object(desktop,"atomic",side_effect=PermissionError):
+                    with self.assertRaises(PermissionError):
+                        guard.hide()
+                self.assertFalse(desktop.w.IsIconic(hwnd))
+                guard.hide()
+                self.assertTrue(desktop.w.IsIconic(hwnd))
+                guard.restore()
+                self.assertFalse(desktop.w.IsIconic(hwnd))
+        finally:
+            root.destroy()
+            desktop.JOURNAL.unlink(missing_ok=True)
+
     def test_gaze_review_tracks_people_separately_and_keeps_latest_photo(self):
         settings=ReviewSettings.parse(True,4,1,2)
         review=GazeReview(settings,"dummy")

@@ -64,13 +64,24 @@ def recover():
         except pywintypes.error: pass
     JOURNAL.unlink(missing_ok=True)
 
+def watch_parent(pid):
+    import win32api
+    import win32event
+    handle=win32api.OpenProcess(0x100000,False,pid)
+    try:
+        win32event.WaitForSingleObject(handle,win32event.INFINITE)
+        recover()
+    finally:
+        handle.Close()
+
 class Desktop:
     def __init__(self): self.state=None;self.excluded_window=None
     def hide(self):
         if self.state is None:
             h=w.GetForegroundWindow()
-            self.state={"front":info(h) if h else [],"apps":[],"shell":[]}
-        s=self.state
+            s={"front":info(h) if h else [],"apps":[],"shell":[]}
+        else:
+            s={**self.state,"apps":self.state["apps"].copy(),"shell":self.state["shell"].copy()}
         apps=[];shell=[]
         for h in tops():
             if h==self.excluded_window:continue
@@ -91,6 +102,7 @@ class Desktop:
             for i in found:
                 if tuple(i[:3]) not in known:s[group].append(i);changed=True
         if changed:atomic(JOURNAL,json.dumps(s).encode())
+        self.state=s
         for i in apps:
             if same(i):w.ShowWindow(i[0],c.SW_SHOWMINNOACTIVE)
         for i in shell:

@@ -82,25 +82,31 @@ class GazeReview:
         for face in faces:
             if face.track not in gazes:
                 continue
-            photo=pending_photo if self.pending is not None and face.track==self.pending[0] else face_photo(frame,face)
-            if photo is None:
-                continue
+            looking=gazes[face.track] is True
+            photo=None
+            if looking:
+                photo=pending_photo if self.pending is not None and face.track==self.pending[0] else face_photo(frame,face)
+                if photo is None:
+                    looking=False
             x,_,width,_=face.box
             center=(x+width/2)/frame.shape[1]
             position="left" if center<.38 else "right" if center>.62 else "center"
             history=self.samples.setdefault(face.track,deque())
-            history.append(Sample(stamp,gazes[face.track] is True,photo,position))
+            history.append(Sample(stamp,looking,photo or b"",position))
             if self.pending is not None or displaying or stamp<self.reviewed.get(face.track,0):
                 continue
             samples=tuple(history)
             watching={i for i,sample in enumerate(samples,1) if sample.watching}
             if watching_seconds(samples,start,watching)>self.settings.threshold:
-                self.submit(face.track,samples,start,watching)
+                latest=photo or face_photo(frame,face)
+                if latest is None:
+                    continue
+                self.submit(face.track,samples,start,watching,latest)
                 self.reviewed[face.track]=stamp+self.settings.window
 
-    def submit(self, track, samples, start, watching):
+    def submit(self, track, samples, start, watching,latest):
         future=Future()
-        self.pending=(track,samples[-1].jpg,future)
+        self.pending=(track,latest,future)
 
         def run():
             try:

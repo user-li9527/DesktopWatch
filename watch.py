@@ -1,3 +1,11 @@
+import sys
+
+# The crash-recovery process only waits on Windows and restores the saved desktop.
+if __name__=="__main__" and "--watch-parent" in sys.argv:
+    from desktop import watch_parent
+    watch_parent(int(sys.argv[-1]))
+    sys.exit(0)
+
 import ctypes
 from dataclasses import asdict
 from datetime import datetime
@@ -5,7 +13,6 @@ from io import BytesIO
 import json
 import os
 import subprocess
-import sys
 import threading
 import time
 import tkinter as tk
@@ -400,7 +407,8 @@ class Panel:
         self.hint.set("请独自面向镜头，缓慢左右转头，保持光线充足")
     def start(self):
         if self.active:return
-        if not self.shortcut.ok or self.vision.refs is None or self.pending_enroll or not self.cam or not self.cam.latest or time.monotonic()-self.cam.latest[0]>=1.5:
+        shot=self.cam.latest if self.cam else None
+        if not self.shortcut.ok or self.vision.refs is None or self.pending_enroll or shot is None or time.monotonic()-shot[0]>=1.5:
             show_dialog(self.root,"开始条件","请确认应急快捷键可用、摄像头已连接并完成本人录入。");return
         rule=("检测到本人离开或旁人朝屏幕方向看时，守屏会返回桌面。" if self.hide_on_bystander.get()
               else "检测到本人离开时，守屏会返回桌面。")
@@ -567,7 +575,12 @@ class Panel:
         fresh=shot is not None and now-shot[0]<1.5
         if fresh and shot[0]!=self.last_stamp:
             if self.awaiting_frame:
-                self.hint.set("已连接 "+self.camera_name.get()+("，可以开始检测" if self.vision.refs is not None else "，请点击「录入本人」"))
+                hint="已连接 "+self.camera_name.get()
+                if self.vision.refs is None:
+                    hint+="，本人特征无法读取，请重新录入" if self.vision.profile_error else "，请点击「录入本人」"
+                elif not self.active:
+                    hint+="，可以开始检测"
+                self.hint.set(hint)
                 self.awaiting_frame=False
             stamp,frame,faces=shot;self.last_stamp=stamp
             if self.pending_enroll and now-self.sample_time>=.45:
@@ -601,6 +614,7 @@ class Panel:
             image=Image.fromarray(cv2.cvtColor(picture,cv2.COLOR_BGR2RGB));image.thumbnail((480,320))
             self.photo=ImageTk.PhotoImage(image);self.preview.configure(image=self.photo)
         if not fresh:
+            self.awaiting_frame=True
             self.previous_observation=None
             self.preview.configure(image="");self.hint.set(self.cam.error if shot is None else "摄像头画面超时")
             if self.active:
@@ -638,13 +652,10 @@ def main():
         vision=Vision()
         vision.monitoring=True
         scene=vision.inspect(np.zeros((480,640,3),np.uint8))
-        if scene.count:
+        if scene.count or vision.rec.feature(np.zeros((112,112,3),np.uint8)).shape!=(1,128):
             raise RuntimeError("本地视觉模型自检失败")
         subprocess.run([str(HELPER),"list"],capture_output=True,check=True,timeout=12,creationflags=0x08000000)
         return
-    if "--watch-parent" in sys.argv:
-        handle=win32api.OpenProcess(0x100000,False,int(sys.argv[-1]))
-        win32event.WaitForSingleObject(handle,win32event.INFINITE);recover();return
     if not getattr(sys,"frozen",False):
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(ctypes.c_wchar_p("DesktopWatch.Guard"))
     if not ctypes.windll.shell32.IsUserAnAdmin():

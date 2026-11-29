@@ -1,10 +1,10 @@
 Unicode true
 Name "守屏"
-OutFile "..\release\DesktopWatch-1.0.15-x64-Setup.exe"
+OutFile "..\release\DesktopWatch-1.0.16-x64-Setup.exe"
 InstallDir "$PROGRAMFILES64\DesktopWatch"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
-BrandingText "守屏 1.0.15"
+BrandingText "守屏 1.0.16"
 
 !include "MUI2.nsh"
 !include "x64.nsh"
@@ -26,11 +26,11 @@ BrandingText "守屏 1.0.15"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
-VIProductVersion "1.0.15.0"
+VIProductVersion "1.0.16.0"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "ProductName" "守屏"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "FileDescription" "守屏安装程序"
-VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "FileVersion" "1.0.15"
-VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "ProductVersion" "1.0.15"
+VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "FileVersion" "1.0.16"
+VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "ProductVersion" "1.0.16"
 
 !macro RequireClosed
   System::Call 'kernel32::OpenMutexW(i 0x100000, i 0, w "Local\DesktopWatchSingleInstance") p.r0'
@@ -88,7 +88,7 @@ Section "守屏"
   CreateShortCut "$DESKTOP\守屏.lnk" "$INSTDIR\DesktopWatch.exe" "" "$INSTDIR\DesktopWatch.exe" 0
   CreateShortCut "$SMPROGRAMS\守屏.lnk" "$INSTDIR\DesktopWatch.exe" "" "$INSTDIR\DesktopWatch.exe" 0
   WriteRegStr HKLM "${APP_KEY}" "DisplayName" "守屏"
-  WriteRegStr HKLM "${APP_KEY}" "DisplayVersion" "1.0.15"
+  WriteRegStr HKLM "${APP_KEY}" "DisplayVersion" "1.0.16"
   WriteRegStr HKLM "${APP_KEY}" "DisplayIcon" "$INSTDIR\DesktopWatch.exe,0"
   WriteRegStr HKLM "${APP_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKLM "${APP_KEY}" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
