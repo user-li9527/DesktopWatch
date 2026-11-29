@@ -21,6 +21,58 @@ from types import SimpleNamespace
 from concurrent.futures import Future
 
 class Checks(unittest.TestCase):
+    def test_guard_starts_with_multiple_people(self):
+        for watching in (True,False):
+            with self.subTest(other_person_watching=watching):
+                root=tk.Tk()
+                with patch.object(watch.Panel,"connect"),patch.object(watch.Panel,"tick"):
+                    app=watch.Panel(root)
+                now=100.
+                frame=np.zeros((64,64,3),np.uint8)
+                # Before the first monitored frame, the preview has not counted people.
+                preview=self.scene(0,False,watching)
+                pair=self.scene(2,False,watching)
+                app.cam=Mock(latest=(now,frame,preview))
+                app.desktop=Mock(state=None)
+                app.desktop.hide.side_effect=lambda:setattr(app.desktop,"state",{})
+                app.desktop.restore.side_effect=lambda:setattr(app.desktop,"state",None)
+                app.vision=Mock()
+                app.vision.verified.side_effect=lambda before, after, track: track==1
+                app.vision.observer.gaze_at_screen.side_effect=lambda frame, face:face.looking
+                app.key="dummy"
+                app.awaiting_frame=False
+                review=Future()
+
+                def observe(scene,elapsed=.1):
+                    nonlocal now
+                    now+=elapsed
+                    app.cam.latest=(now,frame,scene)
+                    app.update()
+
+                try:
+                    with patch.object(app.shortcut,"ok",True),patch.object(watch.time,"monotonic",side_effect=lambda:now),patch.object(watch,"show_dialog",return_value=True),patch.object(app,"submit_review",return_value=review):
+                        app.start()
+                        observe(pair)
+                        self.assertIsNotNone(app.desktop.state)
+                        observe(pair)
+                        self.assertTrue(app.active)
+                        self.assertIsNotNone(app.desktop.state)
+                        if watching:
+                            self.assertIsNone(app.job)
+                            observe(pair,elapsed=55)
+                            self.assertTrue(app.active)
+                            self.assertIsNotNone(app.desktop.state)
+                            observe(self.scene(1,False))
+                        else:
+                            self.assertIs(app.job,review)
+                            review.set_result(('{"people":2,"other_viewers":[],"uncertain":false}',20))
+                            observe(pair)
+                            observe(pair)
+                        self.assertTrue(app.active)
+                        self.assertIsNone(app.desktop.state)
+                finally:
+                    app.close()
+
     def test_guard_start_and_return(self):
         root=tk.Tk()
         with patch.object(watch.Panel,"connect"),patch.object(watch.Panel,"tick"):

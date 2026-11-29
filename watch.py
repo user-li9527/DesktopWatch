@@ -521,6 +521,9 @@ class Panel:
                 self.previous_observation=shot
                 if gate.observe(faces,recovering=self.owner_loss is not None):
                     self.begin_owner_loss()
+                if not self.armed and gate.count>1:
+                    self.armed=True
+                    self.desktop.hide()
                 if self.owner_loss is not None and not self.presence_detail and self.presence_job is None:
                     self.presence_job=(self.submit_review(frame),self.t0,self.owner_loss)
                     self.presence_detail="DeepSeek 正在复核座位"
