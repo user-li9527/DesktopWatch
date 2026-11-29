@@ -26,6 +26,15 @@ SURFACE="#1b1d22"
 TEXT="#edf0f4"
 MUTED="#a6aeba"
 ACCENT="#66d5b7"
+HOTKEY_MODIFIERS={
+    "Ctrl + Alt":0x0003,
+    "Ctrl + Shift":0x0006,
+    "Alt + Shift":0x0005,
+    "Ctrl + Alt + Shift":0x0007,
+}
+HOTKEY_KEYS={key:ord(key) for key in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"}
+HOTKEY_KEYS.update({f"F{i}":0x6f+i for i in range(1,13)})
+DEFAULT_HOTKEY=("Ctrl + Alt","F12")
 
 
 def launch_arguments(*arguments):
@@ -137,24 +146,36 @@ def show_dialog(parent,title,message,accept="确定",cancel=None):
 
 class EmergencyKey(threading.Thread):
     """Receive WM_HOTKEY on its own queue so Tk never consumes it."""
-    def __init__(self):
+    def __init__(self,combo=DEFAULT_HOTKEY):
         super().__init__(daemon=True)
-        self.ready=threading.Event();self.pressed=threading.Event();self.ok=False
+        self.combo=combo
+        self.ready=threading.Event()
+        self.pressed=threading.Event()
+        self.stopped=threading.Event()
+        self.ok=False
         self.start();self.ready.wait(2)
+
+    @property
+    def label(self):
+        return " + ".join(self.combo)
+
     def run(self):
         from ctypes import wintypes as wt
         msg=wt.MSG();u=ctypes.windll.user32
         self.tid=ctypes.windll.kernel32.GetCurrentThreadId()
         u.PeekMessageW(ctypes.byref(msg),None,0,0,0)
-        self.ok=bool(u.RegisterHotKey(None,0x2a1,0x4003,0x7b))
+        modifiers,key=self.combo
+        self.ok=bool(u.RegisterHotKey(None,0x2a1,0x4000|HOTKEY_MODIFIERS[modifiers],HOTKEY_KEYS[key]))
         self.ready.set()
         if self.ok:
             try:
-                while u.GetMessageW(ctypes.byref(msg),None,0,0)>0:
+                while not self.stopped.is_set() and u.GetMessageW(ctypes.byref(msg),None,0,0)>0:
                     if msg.message==0x312:self.pressed.set()
             finally:u.UnregisterHotKey(None,0x2a1)
     def finish(self):
+        self.stopped.set()
         if self.ok:ctypes.windll.user32.PostThreadMessageW(self.tid,0x12,0,0)
+        self.join(timeout=.5)
 
 class Panel:
     def __init__(self,root):
@@ -171,12 +192,17 @@ class Panel:
         self.settings_window=None
         self.device_choices={}
         self.key,self.owner_name,self.preferred_camera="","",""
+        shortcut=DEFAULT_HOTKEY
         try:
             if SETTINGS.exists():
                 settings=json.loads(load(SETTINGS))
                 self.key=settings.get("api_key","")
                 self.owner_name=settings.get("owner_name","")
                 self.preferred_camera=settings.get("camera","")
+                saved=settings.get("hotkey")
+                if (isinstance(saved,list) and len(saved)==2 and all(isinstance(value,str) for value in saved)
+                        and saved[0] in HOTKEY_MODIFIERS and saved[1] in HOTKEY_KEYS):
+                    shortcut=tuple(saved)
             elif KEY.exists():
                 self.key=load(KEY).decode()
         except (OSError,ValueError,AttributeError,pywintypes.error):pass
@@ -192,14 +218,22 @@ class Panel:
         for caption,action in (("录入本人",self.enroll),("开始守护",self.start),("停止并恢复桌面",self.stop)):
             style="Primary.TButton" if action==self.start else "TButton"
             ttk.Button(buttons,text=caption,command=action,style=style).pack(side="left",padx=(0,6))
-        ttk.Label(frm,text="单人本地核验，多人时复核其他人的视线。应急恢复：Ctrl + Alt + F12。",style="Muted.TLabel").pack(anchor="w")
+        self.recovery_hint=tk.StringVar(root)
+        ttk.Label(frm,textvariable=self.recovery_hint,style="Muted.TLabel").pack(anchor="w")
         ttk.Label(frm,textvariable=self.usage).pack(anchor="w",pady=(10,4))
         self.chart=tk.Canvas(frm,height=100,bg=SURFACE,highlightthickness=0);self.chart.pack(fill="both",expand=True)
         self.hint.set("已载入本人特征" if self.vision.refs is not None else "首次使用：正对摄像头，点击「录入本人」")
-        self.shortcut=EmergencyKey();self.hot=self.shortcut.ok
-        if not self.hot:self.status.set("应急快捷键已被占用，请关闭占用程序并重新打开")
+        self.shortcut=EmergencyKey(shortcut)
+        self.show_shortcut()
+        if not self.shortcut.ok:self.status.set("应急快捷键不可用，请在「设置」中更换组合")
         self.connect(self.preferred_camera)
         root.protocol("WM_DELETE_WINDOW",self.close);self.tick_id=root.after(100,self.tick)
+
+    def show_shortcut(self):
+        if self.shortcut.ok:
+            self.recovery_hint.set(f"停止守护并恢复桌面：{self.shortcut.label}")
+        else:
+            self.recovery_hint.set(f"{self.shortcut.label} 不可用，请在「设置」中更换组合。")
 
     def open_settings(self):
         if self.settings_window is not None and self.settings_window.winfo_exists():
@@ -224,6 +258,13 @@ class Panel:
         ttk.Label(form,text="摄像头").grid(row=2,column=0,sticky="w",padx=(0,14),pady=6)
         device_box=ttk.Combobox(form,textvariable=camera,values=list(self.device_choices),width=23,state="readonly")
         device_box.grid(row=2,column=1,sticky="ew",pady=6)
+        modifiers=tk.StringVar(window,value=self.shortcut.combo[0])
+        shortcut_key=tk.StringVar(window,value=self.shortcut.combo[1])
+        ttk.Label(form,text="应急恢复快捷键").grid(row=3,column=0,sticky="w",padx=(0,14),pady=6)
+        ttk.Combobox(form,textvariable=modifiers,values=list(HOTKEY_MODIFIERS),width=23,state="readonly").grid(
+            row=3,column=1,sticky="ew",pady=6)
+        ttk.Combobox(form,textvariable=shortcut_key,values=list(HOTKEY_KEYS),width=8,state="readonly").grid(
+            row=3,column=2,sticky="ew",padx=(8,0))
         status=tk.StringVar(window)
 
         def reconnect():
@@ -243,27 +284,45 @@ class Panel:
             if self.active and selected_camera!=self.camera_name.get():
                 status.set("请先停止守护，再切换摄像头。")
                 return
-            if selected_camera!=self.camera_name.get() and not self.connect(selected_camera):
-                status.set("摄像头暂时无法切换，请稍后重试。")
-                return
-            settings={"owner_name":selected_name,"api_key":key.get().strip(),
-                      "camera":self.camera_name.get()}
+            combo=(modifiers.get(),shortcut_key.get())
+            old_shortcut=self.shortcut
+            candidate=None
+            if combo!=old_shortcut.combo or not old_shortcut.ok:
+                candidate=EmergencyKey(combo)
+                if not candidate.ok:
+                    candidate.finish()
+                    status.set(f"{candidate.label} 已被占用或不可用，请选择其他组合。")
+                    return
             try:
+                if selected_camera!=self.camera_name.get() and not self.connect(selected_camera):
+                    status.set("摄像头暂时无法切换，请稍后重试。")
+                    return
+                settings={"owner_name":selected_name,"api_key":key.get().strip(),
+                          "camera":self.camera_name.get(),"hotkey":list(combo)}
                 store(SETTINGS,json.dumps(settings,ensure_ascii=False).encode("utf-8"))
+                if candidate is not None:
+                    self.shortcut=candidate
+                    candidate=None
+                    old_shortcut.finish()
+                    if old_shortcut.pressed.is_set():self.shortcut.pressed.set()
+                    self.show_shortcut()
+                    if not old_shortcut.ok and not self.active:self.status.set("尚未开始守护")
             except (OSError,pywintypes.error):
                 status.set("保存设置失败，请检查本机的文件权限。")
                 return
+            finally:
+                if candidate is not None:candidate.finish()
             self.owner_name=settings["owner_name"]
             self.key=settings["api_key"]
             self.preferred_camera=settings["camera"]
             window.destroy()
 
         ttk.Button(form,text="重新连接",command=reconnect).grid(row=2,column=2,padx=(8,0))
-        ttk.Label(form,textvariable=self.hint,style="Muted.TLabel",wraplength=410).grid(row=3,columnspan=3,sticky="w",pady=(8,0))
-        ttk.Label(form,textvariable=status,wraplength=410).grid(row=4,columnspan=3,sticky="w",pady=(4,0))
+        ttk.Label(form,textvariable=self.hint,style="Muted.TLabel",wraplength=410).grid(row=4,columnspan=3,sticky="w",pady=(8,0))
+        ttk.Label(form,textvariable=status,wraplength=410).grid(row=5,columnspan=3,sticky="w",pady=(4,0))
         if self.active:
             status.set("API Key 在下次开始守护时生效。")
-        ttk.Button(form,text="保存",style="Primary.TButton",command=save).grid(row=5,columnspan=3,sticky="e",pady=(12,0))
+        ttk.Button(form,text="保存",style="Primary.TButton",command=save).grid(row=6,columnspan=3,sticky="e",pady=(12,0))
         window.bind("<Escape>",lambda event:window.destroy())
         dark_titlebar(window)
 
@@ -288,9 +347,9 @@ class Panel:
         self.hint.set("请独自面向镜头，缓慢左右转头，保持光线充足")
     def start(self):
         if self.active:return
-        if not self.hot or not self.key or self.vision.refs is None or self.pending_enroll or not self.cam or not self.cam.latest or time.monotonic()-self.cam.latest[0]>=1.5:
+        if not self.shortcut.ok or not self.key or self.vision.refs is None or self.pending_enroll or not self.cam or not self.cam.latest or time.monotonic()-self.cam.latest[0]>=1.5:
             show_dialog(self.root,"开始条件","请确认应急快捷键可用、摄像头已连接并完成本人录入。API Key 可在右上角的「设置」填写。");return
-        if not show_dialog(self.root,"开始守护","请让摄像头看清本人的脸。单人时在本机核验身份。识别不到已确认的本人时，会发送一帧给 DeepSeek 检查座位；多人时最多发送两帧复核其他人的视线。Ctrl + Alt + F12 可随时停止并恢复。",cancel="取消"):return
+        if not show_dialog(self.root,"开始守护","请让摄像头看清本人的脸。单人时在本机核验身份。识别不到已确认的本人时，会发送一帧给 DeepSeek 检查座位；多人时最多发送两帧复核其他人的视线。"+f"{self.shortcut.label} 可随时停止并恢复。",cancel="取消"):return
         shot=self.cam.latest
         if shot is None or time.monotonic()-shot[0]>=1.5:
             show_dialog(self.root,"摄像头已断开","请在「设置」中重新连接摄像头。")

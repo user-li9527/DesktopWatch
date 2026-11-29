@@ -40,7 +40,6 @@ class Checks(unittest.TestCase):
         app.vision.observer.gaze_at_screen.side_effect=lambda frame,face:face.looking
         app.key="dummy"
         app.owner_name="测试本人"
-        app.hot=True
         app.awaiting_frame=False
 
         def submit(frame,label=None):
@@ -54,7 +53,7 @@ class Checks(unittest.TestCase):
             app.update()
 
         try:
-            with patch.object(watch.time,"monotonic",side_effect=lambda:now[0]),patch.object(watch,"show_dialog",return_value=True),patch.object(app,"submit_review",side_effect=submit):
+            with patch.object(app.shortcut,"ok",True),patch.object(watch.time,"monotonic",side_effect=lambda:now[0]),patch.object(watch,"show_dialog",return_value=True),patch.object(app,"submit_review",side_effect=submit):
                 app.start()
                 solo=self.scene(1,False)
                 observe(solo)
@@ -250,7 +249,14 @@ class Checks(unittest.TestCase):
         path=Path(sandbox.name)/"test-settings.bin"
         old_key=Path(sandbox.name)/"test-legacy-api.bin"
         watch.store(old_key,b"existing-key")
-        with patch.object(watch,"KEY",old_key),patch.object(watch,"SETTINGS",path),patch.object(watch.Panel,"connect"),patch.object(watch.Panel,"tick"):
+        registrations=[]
+        def register(combo):
+            shortcut=Mock(combo=combo,label=" + ".join(combo),ok=combo!=("Ctrl + Shift","F9"))
+            shortcut.pressed.is_set.return_value=False
+            registrations.append(shortcut)
+            return shortcut
+
+        with patch.object(watch,"KEY",old_key),patch.object(watch,"SETTINGS",path),patch.object(watch,"EmergencyKey",side_effect=register),patch.object(watch.Panel,"connect"),patch.object(watch.Panel,"tick"):
             app=watch.Panel(root)
             app.camera_name.set("测试摄像头")
             app.device_choices={"测试摄像头":{"native":0}}
@@ -260,8 +266,28 @@ class Checks(unittest.TestCase):
             entries=[w for w in form.winfo_children() if isinstance(w,ttk.Entry) and not isinstance(w,ttk.Combobox)]
             self.assertEqual(entries[1].get(),"existing-key")
             entries[0].insert(0,"王小明")
-            next(w for w in form.winfo_children() if isinstance(w,ttk.Button) and w.cget("text")=="保存").invoke()
+            combos=[w for w in form.winfo_children() if isinstance(w,ttk.Combobox)]
+            camera,modifiers,key=combos
+            self.assertEqual((modifiers.get(),key.get()),watch.DEFAULT_HOTKEY)
+            modifiers.set("Ctrl + Shift")
+            key.set("F9")
+            save=next(w for w in form.winfo_children() if isinstance(w,ttk.Button) and w.cget("text")=="保存")
+            original=app.shortcut
+            save.invoke()
+            self.assertIs(app.shortcut,original)
+            self.assertFalse(path.exists())
+            original.finish.assert_not_called()
+            registrations[-1].finish.assert_called_once()
+            key.set("K")
+            with patch.object(watch,"store",side_effect=PermissionError):
+                save.invoke()
+                self.assertIs(app.shortcut,original)
+                registrations[-1].finish.assert_called_once()
+            save.invoke()
             self.assertEqual(app.owner_name,"王小明")
+            self.assertEqual(app.shortcut.combo,("Ctrl + Shift","K"))
+            self.assertIn("Ctrl + Shift + K",app.recovery_hint.get())
+            original.finish.assert_called_once()
             self.assertNotIn(b"existing-key",path.read_bytes())
             app.open_settings()
             camera=Mock()
@@ -273,7 +299,9 @@ class Checks(unittest.TestCase):
             desktop.restore.assert_called_once()
             root=tk.Tk()
             app=watch.Panel(root)
-            try:self.assertEqual((app.owner_name,app.key,app.preferred_camera),("王小明","existing-key","测试摄像头"))
+            try:
+                self.assertEqual((app.owner_name,app.key,app.preferred_camera),("王小明","existing-key","测试摄像头"))
+                self.assertEqual(app.shortcut.combo,("Ctrl + Shift","K"))
             finally:app.close()
 
     def test_name_only_in_local_preview(self):
