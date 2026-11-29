@@ -17,7 +17,7 @@ import win32api,win32con,win32event
 from camera import Camera,devices
 from desktop import ROOT,DATA,Desktop,recover
 from vision import Vision,annotate,cloud,load,store
-from events import EventGate,agrees,presence
+from events import EventGate,other_people_watching,presence
 
 KEY=DATA/"api.bin"
 SETTINGS=DATA/"settings.bin"
@@ -35,6 +35,8 @@ HOTKEY_MODIFIERS={
 HOTKEY_KEYS={key:ord(key) for key in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"}
 HOTKEY_KEYS.update({f"F{i}":0x6f+i for i in range(1,13)})
 DEFAULT_HOTKEY=("Ctrl + Alt","F12")
+GAZE_STABILITY_SECONDS=1.0
+GAZE_SAMPLE_INTERVAL=.25
 
 
 def launch_arguments(*arguments):
@@ -349,7 +351,7 @@ class Panel:
         if self.active:return
         if not self.shortcut.ok or not self.key or self.vision.refs is None or self.pending_enroll or not self.cam or not self.cam.latest or time.monotonic()-self.cam.latest[0]>=1.5:
             show_dialog(self.root,"开始条件","请确认应急快捷键可用、摄像头已连接并完成本人录入。API Key 可在右上角的「设置」填写。");return
-        if not show_dialog(self.root,"开始守护","请让摄像头看清本人的脸。单人时在本机核验身份。识别不到已确认的本人时，会发送一帧给 DeepSeek 检查座位；多人时最多发送两帧复核其他人的视线。"+f"{self.shortcut.label} 可随时停止并恢复。",cancel="取消"):return
+        if not show_dialog(self.root,"开始守护","请让摄像头看清本人的脸。单人时在本机核验身份。识别不到已确认的本人时，会发送一帧给 DeepSeek 检查座位；多人时，每次视线稳定后最多发送两帧进行复核。"+f"{self.shortcut.label} 可随时停止并恢复。",cancel="取消"):return
         shot=self.cam.latest
         if shot is None or time.monotonic()-shot[0]>=1.5:
             show_dialog(self.root,"摄像头已断开","请在「设置」中重新连接摄像头。")
@@ -397,8 +399,12 @@ class Panel:
     def consider_event(self,previous,shot):
         gate=self.gate
         scene=shot[2]
-        if (gate.used or not scene or previous is None or shot[0]<gate.retry_at
-                or (gate.count>1 and (self.job is not None or gate.requests>=2))):
+        if not scene or previous is None:
+            return
+        if gate.review_track is not None:
+            self.review_gaze(shot)
+            return
+        if gate.used or shot[0]<gate.retry_at or (gate.count>1 and self.job is not None):
             return
         matches=[(face,self.vision.verified(previous,shot,face.track)) for face in scene]
         owners=[face for face,matched in matches if matched]
@@ -411,25 +417,45 @@ class Panel:
             gate.retry_at=shot[0]+.8
             gate.detail="人脸与本人样本不匹配" if gate.used else "请正对镜头，正在重新核验"
             return
-        gate.used=True
         owner=owners[0]
         if gate.count==1:
+            gate.used=True
             gate.owner=owner.track
             gate.detail="本人已确认"
             return
-        if any(self.vision.observer.gaze_at_screen(shot[1],face) for face in scene if face is not owner):
-            gate.detail="其他人正在注视屏幕"
+        gate.review_track=owner.track
+        self.review_gaze(shot)
+
+    def review_gaze(self,shot):
+        gate=self.gate
+        stamp,frame,scene=shot
+        if stamp<gate.next_gaze_check:
             return
+        gazes=tuple(self.vision.observer.gaze_at_screen(frame,face)
+                    for face in sorted(scene,key=lambda face:face.track) if face.track!=gate.review_track)
+        gate.next_gaze_check=stamp+GAZE_SAMPLE_INTERVAL
+        if gate.gazes!=gazes:
+            gate.gazes=gazes
+            gate.gaze_started_at=stamp
+            gate.version+=1
+            gate.used=False
+            gate.requests=0
+            gate.retry_at=0
+            gate.detail=f"等待其他人的视线稳定（{GAZE_STABILITY_SECONDS:g} 秒）"
+        if (gate.used or self.job is not None or stamp<gate.retry_at
+                or stamp-gate.gaze_started_at<GAZE_STABILITY_SECONDS):
+            return
+        gate.used=True
         gate.requests+=1
         gate.detail="正在复核其他人的视线"
         self.sent_session=self.t0
         self.sent_serial=self.serial
         self.sent_version=gate.version
         self.sent_event=gate.event
-        self.sent_track=owner.track
+        self.sent_track=gate.review_track
         self.sent_shot=shot
-        label=f"F{scene.index(owner)+1}"
-        self.job=self.submit_review(annotate(shot[1],scene),label)
+        label=next(f"F{i}" for i,face in enumerate(scene,start=1) if face.track==gate.review_track)
+        self.job=self.submit_review(annotate(frame,scene),label)
 
     def retry_review(self,reason,now,permanent=False):
         gate=self.gate
@@ -471,18 +497,23 @@ class Panel:
     def finish_review(self,now,fresh):
         job,self.job=self.job,None
         gate=self.gate
-        current=self.sent_serial==self.serial and self.sent_event==gate.event
+        current=(self.sent_serial==self.serial and self.sent_event==gate.event
+                 and self.sent_version==gate.version)
         try:
             reply,usage=job.result()
             if self.sent_session==self.t0:
                 self.record_usage(now,usage)
             if not current:return
-            if not fresh or self.sent_version!=gate.version or now-self.sent_shot[0]>22:
+            if not fresh or now-self.sent_shot[0]>22:
                 self.retry_review("画面中的人员已变化或回复超时",now)
-            elif agrees(reply,self.sent_shot[2],self.sent_track):
-                gate.owner=self.sent_track
-                gate.detail="本人已确认"
-            else:self.retry_review("云端未确认人数或注视方向",now)
+                return
+            watching=other_people_watching(reply,self.sent_shot[2],self.sent_track)
+            if watching is None:
+                self.retry_review("云端未确认人数或注视方向",now)
+                return
+            gate.other_viewers=watching
+            gate.owner=None if watching else self.sent_track
+            gate.detail="其他人正在注视屏幕" if watching else "确认其他人未注视屏幕"
         except requests.HTTPError as exc:
             if current:
                 code=exc.response.status_code if exc.response is not None else 0
@@ -521,9 +552,8 @@ class Panel:
                 self.previous_observation=shot
                 if gate.observe(faces,recovering=self.owner_loss is not None):
                     self.begin_owner_loss()
-                if not self.armed and gate.count>1:
+                if gate.count>1:
                     self.armed=True
-                    self.desktop.hide()
                 if self.owner_loss is not None and not self.presence_detail and self.presence_job is None:
                     self.presence_job=(self.submit_review(frame),self.t0,self.owner_loss)
                     self.presence_detail="DeepSeek 正在复核座位"
@@ -532,9 +562,12 @@ class Panel:
                     self.owner_loss=None
                     self.armed=True
                     if self.desktop.state is not None:self.desktop.restore()
-                    detail="守护中 · 本人已验证" if gate.count==1 else "守护中 · 本人已验证，上次核验时其他人注视数为 0"
+                    detail="守护中 · 本人已验证"
+                    if gate.count>1:detail+=" · "+gate.detail
                 else:
-                    if self.armed and self.desktop.state is None:self.desktop.hide()
+                    should_hide=(gate.count<=1 or self.owner_loss is not None
+                                 or gate.other_viewers or gate.local_failures>=3)
+                    if self.armed and should_hide and self.desktop.state is None:self.desktop.hide()
                     if self.owner_loss is not None:
                         detail=(self.presence_detail or "等待座位复核")+" · 等待重新确认本人"
                     else:

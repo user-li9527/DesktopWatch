@@ -14,6 +14,11 @@ class EventGate:
         self.local_failures = 0
         self.retry_at = 0
         self.detail = ""
+        self.review_track = None
+        self.gazes = None
+        self.gaze_started_at = 0
+        self.next_gaze_check = 0
+        self.other_viewers = False
 
     def observe(self, scene, recovering=False):
         tracks = tuple(sorted(face.track for face in scene))
@@ -24,7 +29,7 @@ class EventGate:
             self.version += 1
             self.signature = signature
 
-        if scene.count == self.count and not lost_owner and not (recovering and changed):
+        if scene.count == self.count and not lost_owner and not (changed and (recovering or scene.count>1)):
             return False
 
         self.count = scene.count
@@ -34,6 +39,11 @@ class EventGate:
         self.requests = self.local_failures = 0
         self.retry_at = 0
         self.detail = ""
+        self.review_track = None
+        self.gazes = None
+        self.gaze_started_at = 0
+        self.next_gaze_check = 0
+        self.other_viewers = False
         return lost_owner
 
 
@@ -46,8 +56,16 @@ def presence(content):
     raise ValueError("座位检测结果格式异常")
 
 
-def agrees(content, scene, track):
+def other_people_watching(content, scene, track):
     answer = json.loads(content)
-    return (type(answer.get("people")) is int and answer["people"] == scene.count
-            and answer.get("uncertain") is False and answer.get("other_viewers") == []
-            and any(face.track == track for face in scene))
+    if (not isinstance(answer,dict) or type(answer.get("people")) is not int
+            or answer["people"]!=scene.count or answer.get("uncertain") is not False
+            or not any(face.track==track for face in scene)):
+        return None
+    labels={f"F{i}" for i,face in enumerate(scene,start=1) if face.track!=track}
+    if scene.count>len(scene):
+        labels.add("unknown")
+    viewers=answer.get("other_viewers")
+    if not isinstance(viewers,list) or any(not isinstance(label,str) or label not in labels for label in viewers):
+        return None
+    return bool(viewers)

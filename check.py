@@ -15,7 +15,7 @@ import tkinter as tk
 import desktop
 import watch
 from vision import Vision, annotate, cloud, PROFILE
-from events import EventGate, agrees
+from events import EventGate, other_people_watching
 from observer import Scene
 from types import SimpleNamespace
 from concurrent.futures import Future
@@ -31,7 +31,9 @@ class Checks(unittest.TestCase):
                 frame=np.zeros((64,64,3),np.uint8)
                 # Before the first monitored frame, the preview has not counted people.
                 preview=self.scene(0,False,watching)
-                pair=self.scene(2,False,watching)
+                # The local estimate may incorrectly flag a bystander staring past the display.
+                pair=self.scene(2,False,True)
+                away=self.scene(2,False,False)
                 app.cam=Mock(latest=(now,frame,preview))
                 app.desktop=Mock(state=None)
                 app.desktop.hide.side_effect=lambda:setattr(app.desktop,"state",{})
@@ -53,21 +55,50 @@ class Checks(unittest.TestCase):
                     with patch.object(app.shortcut,"ok",True),patch.object(watch.time,"monotonic",side_effect=lambda:now),patch.object(watch,"show_dialog",return_value=True),patch.object(app,"submit_review",return_value=review):
                         app.start()
                         observe(pair)
-                        self.assertIsNotNone(app.desktop.state)
+                        self.assertIsNone(app.desktop.state)
                         observe(pair)
                         self.assertTrue(app.active)
-                        self.assertIsNotNone(app.desktop.state)
+                        self.assertIsNone(app.desktop.state)
+                        self.assertIsNone(app.job)
+                        observe(away,elapsed=.4)
+                        observe(pair,elapsed=.4)
+                        observe(pair,elapsed=.5)
+                        self.assertIsNone(app.job)
+                        self.assertIsNone(app.desktop.state)
+                        observe(pair,elapsed=.6)
+                        self.assertIs(app.job,review)
+                        viewers=["F2"] if watching else []
+                        review.set_result((json.dumps(dict(people=2,other_viewers=viewers,uncertain=False)),20))
+                        observe(pair)
+                        observe(pair)
                         if watching:
+                            self.assertIsNotNone(app.desktop.state)
                             self.assertIsNone(app.job)
                             observe(pair,elapsed=55)
                             self.assertTrue(app.active)
                             self.assertIsNotNone(app.desktop.state)
-                            observe(self.scene(1,False))
-                        else:
-                            self.assertIs(app.job,review)
-                            review.set_result(('{"people":2,"other_viewers":[],"uncertain":false}',20))
-                            observe(pair)
-                            observe(pair)
+                            obsolete=Future()
+                            with patch.object(app,"submit_review",return_value=obsolete):
+                                observe(away,elapsed=.6)
+                                observe(away,elapsed=1.1)
+                                self.assertIs(app.job,obsolete)
+                                # The camera sees the person look back before the old reply arrives.
+                                observe(pair,elapsed=.4)
+                                obsolete.set_result(('{"people":2,"other_viewers":[],"uncertain":false}',9))
+                                observe(pair)
+                                observe(pair)
+                                self.assertIsNotNone(app.desktop.state)
+                            pair=away
+                            review=Future()
+                            with patch.object(app,"submit_review",return_value=review):
+                                observe(pair,elapsed=.6)
+                                self.assertIsNone(app.job)
+                                observe(pair,elapsed=1.1)
+                                self.assertIs(app.job,review)
+                                self.assertIsNotNone(app.desktop.state)
+                                review.set_result(('{"people":2,"other_viewers":[],"uncertain":false}',9))
+                                observe(pair)
+                                observe(pair)
                         self.assertTrue(app.active)
                         self.assertIsNone(app.desktop.state)
                 finally:
@@ -146,14 +177,19 @@ class Checks(unittest.TestCase):
                 self.assertFalse(requests_sent)
                 pair=self.scene(2,False,True)
                 observe(pair)
+                self.assertIsNone(app.desktop.state)
+                observe(pair,elapsed=1.1)
+                requests_sent.pop().set_result(('{"people":2,"other_viewers":["F2"],"uncertain":false}',0))
+                observe(pair)
+                observe(pair)
                 self.assertIsNotNone(app.desktop.state)
-                self.assertFalse(requests_sent)
                 observe(solo,.01)
                 self.assertIsNone(app.desktop.state)
                 pair=self.scene(2,False,False)
                 observe(pair)
+                observe(pair,elapsed=1.1)
                 self.assertEqual(len(requests_sent),1)
-                self.assertIsNotNone(app.desktop.state)
+                self.assertIsNone(app.desktop.state)
                 observe(solo,.01)  # A slow group request cannot delay a sole owner.
                 self.assertIsNone(app.desktop.state)
                 requests_sent[0].set_result(('{"people":2,"other_viewers":["F2"],"uncertain":false}',25))
@@ -161,6 +197,7 @@ class Checks(unittest.TestCase):
                 self.assertEqual(app.tokens,50)
                 self.assertIsNone(app.desktop.state)
                 observe(pair)
+                observe(pair,elapsed=1.1)
                 requests_sent[1].set_result(('{"people":2,"other_viewers":[],"uncertain":false}',20))
                 observe(pair)
                 observe(pair)
@@ -197,9 +234,10 @@ class Checks(unittest.TestCase):
 
     def test_group_reply(self):
         pair=self.scene(2,False,False)
-        for n,others,uncertain,expected in [(2,[],False,True),(1,[],False,False),
-                (2,["F2"],False,False),(2,[],True,False),(2,["unknown"],False,False)]:
-            self.assertEqual(agrees(json.dumps(dict(people=n,other_viewers=others,uncertain=uncertain)),pair,1),expected)
+        for n,others,uncertain,expected in [(2,[],False,False),(1,[],False,None),
+                (2,["F2"],False,True),(2,[],True,None),(2,["unknown"],False,None),
+                (2,["F1"],False,None)]:
+            self.assertIs(other_people_watching(json.dumps(dict(people=n,other_viewers=others,uncertain=uncertain)),pair,1),expected)
 
     def test_model_and_api(self):
         vision=Vision()
