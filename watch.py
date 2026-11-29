@@ -1,0 +1,560 @@
+import ctypes
+import json
+import math
+import os
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import Future
+import tkinter as tk
+from tkinter import ttk
+import cv2
+import requests
+from PIL import Image,ImageTk
+import pywintypes
+import win32api,win32con,win32event
+from camera import Camera,devices
+from desktop import ROOT,DATA,Desktop,recover
+from vision import Vision,annotate,cloud,load,store
+from events import EventGate,agrees,presence
+
+KEY=DATA/"api.bin"
+SETTINGS=DATA/"settings.bin"
+BACKGROUND="#101114"
+SURFACE="#1b1d22"
+TEXT="#edf0f4"
+MUTED="#a6aeba"
+ACCENT="#66d5b7"
+
+
+def launch_arguments(*arguments):
+    if getattr(sys,"frozen",False):
+        return [sys.executable,*arguments]
+    return [sys.executable,str(ROOT/"watch.py"),*arguments]
+
+
+def dark_theme(root):
+    icon=ROOT/"DesktopWatch.ico"
+    if not icon.is_file():
+        icon=ROOT/"packaging"/"DesktopWatch.ico"
+    if icon.is_file():
+        root.iconbitmap(default=str(icon))
+    root.configure(background=BACKGROUND)
+    root.option_add("*TCombobox*Listbox.background",SURFACE)
+    root.option_add("*TCombobox*Listbox.foreground",TEXT)
+    root.option_add("*TCombobox*Listbox.selectBackground","#303d47")
+    root.option_add("*TCombobox*Listbox.selectForeground",TEXT)
+    style=ttk.Style(root)
+    style.theme_use("clam")
+    style.configure(".",background=BACKGROUND,foreground=TEXT,font=("Microsoft YaHei UI",10))
+    style.configure("Muted.TLabel",foreground=MUTED)
+    style.configure("TEntry",fieldbackground=SURFACE,bordercolor="#414754",insertcolor=TEXT,padding=6)
+    style.configure("TCombobox",fieldbackground=SURFACE,background=SURFACE,
+                    bordercolor="#414754",arrowcolor=TEXT,padding=5)
+    style.map("TCombobox",fieldbackground=[("readonly",SURFACE)],
+              foreground=[("readonly",TEXT)],selectbackground=[("readonly",SURFACE)],
+              selectforeground=[("readonly",TEXT)])
+    style.configure("TButton",background=SURFACE,bordercolor="#414754",
+                    lightcolor=SURFACE,darkcolor=SURFACE,padding=(11,6))
+    style.map("TButton",background=[("pressed","#383f49"),("active","#2a3038")])
+    style.configure("Primary.TButton",background=ACCENT,foreground="#101c19",
+                    bordercolor=ACCENT,lightcolor=ACCENT,darkcolor=ACCENT)
+    style.map("Primary.TButton",background=[("pressed","#40b493"),("active","#85e7cb")])
+    dark_titlebar(root)
+
+
+def dark_titlebar(window):
+    window.update_idletasks()
+    get_parent=ctypes.windll.user32.GetParent
+    get_parent.argtypes=[ctypes.c_void_p]
+    get_parent.restype=ctypes.c_void_p
+    hwnd=get_parent(window.winfo_id())
+    if hwnd:
+        enabled=ctypes.c_int(1)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd),20,ctypes.byref(enabled),ctypes.sizeof(enabled))
+        caption=ctypes.c_uint32(0x141110)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd),35,ctypes.byref(caption),ctypes.sizeof(caption))
+        caption_text=ctypes.c_uint32(0xf4f0ed)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd),36,ctypes.byref(caption_text),ctypes.sizeof(caption_text))
+
+
+def show_dialog(parent,title,message,accept="确定",cancel=None):
+    own_root=parent is None
+    if own_root:
+        parent=tk.Tk()
+        parent.withdraw()
+        dark_theme(parent)
+    dialog=tk.Toplevel(parent)
+    dialog.withdraw()
+    dialog.title(title)
+    dialog.configure(background=BACKGROUND)
+    dialog.resizable(False,False)
+    if parent.winfo_viewable():
+        dialog.transient(parent)
+    accepted=False
+
+    def finish(result=False):
+        nonlocal accepted
+        accepted=result
+        dialog.destroy()
+
+    content=ttk.Frame(dialog,padding=(24,22,24,16))
+    content.pack(fill="both",expand=True)
+    ttk.Label(content,text=message,wraplength=440,justify="left").pack(anchor="w")
+    buttons=ttk.Frame(content)
+    buttons.pack(fill="x",pady=(22,0))
+    if cancel:
+        cancel_button=ttk.Button(buttons,text=cancel,width=8,command=finish)
+        cancel_button.pack(side="right")
+    accept_button=ttk.Button(buttons,text=accept,width=8,style="Primary.TButton",
+                             command=lambda:finish(True))
+    accept_button.pack(side="right",padx=(0,8) if cancel else 0)
+    dialog.protocol("WM_DELETE_WINDOW",finish)
+    dialog.bind("<Escape>",lambda event:finish())
+    dialog.bind("<Return>",lambda event:finish(not cancel or dialog.focus_get()!=cancel_button))
+    try:
+        dark_titlebar(dialog)
+        if parent.winfo_viewable():
+            x=parent.winfo_rootx()+(parent.winfo_width()-dialog.winfo_reqwidth())//2
+            y=parent.winfo_rooty()+(parent.winfo_height()-dialog.winfo_reqheight())//2
+        else:
+            x=(dialog.winfo_screenwidth()-dialog.winfo_reqwidth())//2
+            y=(dialog.winfo_screenheight()-dialog.winfo_reqheight())//2
+        dialog.geometry(f"+{max(0,x)}+{max(0,y)}")
+        dialog.deiconify()
+        dialog.wait_visibility()
+        dialog.grab_set()
+        accept_button.focus_set()
+        dialog.wait_window()
+        return accepted
+    finally:
+        if own_root:
+            parent.destroy()
+
+class EmergencyKey(threading.Thread):
+    """Receive WM_HOTKEY on its own queue so Tk never consumes it."""
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.ready=threading.Event();self.pressed=threading.Event();self.ok=False
+        self.start();self.ready.wait(2)
+    def run(self):
+        from ctypes import wintypes as wt
+        msg=wt.MSG();u=ctypes.windll.user32
+        self.tid=ctypes.windll.kernel32.GetCurrentThreadId()
+        u.PeekMessageW(ctypes.byref(msg),None,0,0,0)
+        self.ok=bool(u.RegisterHotKey(None,0x2a1,0x4003,0x7b))
+        self.ready.set()
+        if self.ok:
+            try:
+                while u.GetMessageW(ctypes.byref(msg),None,0,0)>0:
+                    if msg.message==0x312:self.pressed.set()
+            finally:u.UnregisterHotKey(None,0x2a1)
+    def finish(self):
+        if self.ok:ctypes.windll.user32.PostThreadMessageW(self.tid,0x12,0,0)
+
+class Panel:
+    def __init__(self,root):
+        self.root=root;root.title("守屏 · 摄像头隐私守护");root.geometry("740x760");root.minsize(590,680)
+        dark_theme(root)
+        self.vision=Vision();self.desktop=Desktop()
+        self.active=False;self.armed=False;self.job=None;self.serial=0;self.pending_enroll=False;self.samples=[];self.good=0
+        self.presence_job=None
+        self.owner_loss=None
+        self.presence_detail=""
+        self.last_stamp=0.;self.last_watch=0.;self.previous_observation=None
+        self.cam=None;self.tokens=0;self.points=[(0,0)];self.t0=None;self.camera_name=tk.StringVar()
+        self.hint=tk.StringVar();self.status=tk.StringVar(value="尚未开始守护");self.usage=tk.StringVar(value="本次累计 0 tokens")
+        self.settings_window=None
+        self.device_choices={}
+        self.key,self.owner_name,self.preferred_camera="","",""
+        try:
+            if SETTINGS.exists():
+                settings=json.loads(load(SETTINGS))
+                self.key=settings.get("api_key","")
+                self.owner_name=settings.get("owner_name","")
+                self.preferred_camera=settings.get("camera","")
+            elif KEY.exists():
+                self.key=load(KEY).decode()
+        except (OSError,ValueError,AttributeError,pywintypes.error):pass
+        frm=ttk.Frame(root,padding=18);frm.pack(fill="both",expand=True)
+        header=ttk.Frame(frm)
+        header.pack(fill="x",pady=(0,10))
+        ttk.Label(header,text="使用守屏时请以管理员身份运行",style="Muted.TLabel").pack(side="left")
+        ttk.Button(header,text="⚙  设置",command=self.open_settings).pack(side="right")
+        self.preview=ttk.Label(frm,anchor="center",background=SURFACE);self.preview.pack(fill="x")
+        ttk.Label(frm,textvariable=self.hint,wraplength=540).pack(anchor="w",pady=(8,0))
+        ttk.Label(frm,textvariable=self.status,font=("Microsoft YaHei UI",12,"bold")).pack(anchor="w",pady=3)
+        buttons=ttk.Frame(frm);buttons.pack(fill="x",pady=6)
+        for caption,action in (("录入本人",self.enroll),("开始守护",self.start),("停止并恢复桌面",self.stop)):
+            style="Primary.TButton" if action==self.start else "TButton"
+            ttk.Button(buttons,text=caption,command=action,style=style).pack(side="left",padx=(0,6))
+        ttk.Label(frm,text="单人本地核验，多人时复核其他人的视线。应急恢复：Ctrl + Alt + F12。",style="Muted.TLabel").pack(anchor="w")
+        ttk.Label(frm,textvariable=self.usage).pack(anchor="w",pady=(10,4))
+        self.chart=tk.Canvas(frm,height=100,bg=SURFACE,highlightthickness=0);self.chart.pack(fill="both",expand=True)
+        self.hint.set("已载入本人特征" if self.vision.refs is not None else "首次使用：正对摄像头，点击「录入本人」")
+        self.shortcut=EmergencyKey();self.hot=self.shortcut.ok
+        if not self.hot:self.status.set("应急快捷键已被占用，请关闭占用程序并重新打开")
+        self.connect(self.preferred_camera)
+        root.protocol("WM_DELETE_WINDOW",self.close);self.tick_id=root.after(100,self.tick)
+
+    def open_settings(self):
+        if self.settings_window is not None and self.settings_window.winfo_exists():
+            self.settings_window.lift()
+            self.settings_window.focus_set()
+            return
+        window=tk.Toplevel(self.root)
+        self.settings_window=window
+        window.title("守屏设置")
+        window.configure(background=BACKGROUND)
+        window.transient(self.root)
+        window.resizable(False,False)
+        form=ttk.Frame(window,padding=22)
+        form.pack(fill="both",expand=True)
+        name=tk.StringVar(window,value=self.owner_name)
+        key=tk.StringVar(window,value=self.key)
+        camera=tk.StringVar(window,value=self.camera_name.get())
+        for row,(label,value,mask) in enumerate((
+                ("用户姓名",name,""),("DeepSeek API Key",key,"●"))):
+            ttk.Label(form,text=label).grid(row=row,column=0,sticky="w",padx=(0,14),pady=6)
+            ttk.Entry(form,textvariable=value,show=mask,width=36).grid(row=row,column=1,columnspan=2,sticky="ew",pady=6)
+        ttk.Label(form,text="摄像头").grid(row=2,column=0,sticky="w",padx=(0,14),pady=6)
+        device_box=ttk.Combobox(form,textvariable=camera,values=list(self.device_choices),width=23,state="readonly")
+        device_box.grid(row=2,column=1,sticky="ew",pady=6)
+        status=tk.StringVar(window)
+
+        def reconnect():
+            if self.active:
+                status.set("请先停止守护，再重新连接摄像头。")
+                return
+            self.connect(camera.get())
+            device_box.configure(values=list(self.device_choices))
+            camera.set(self.camera_name.get())
+
+        def save():
+            selected_name=name.get().strip()
+            if len(selected_name)>32:
+                status.set("用户姓名最多 32 个字符。")
+                return
+            selected_camera=camera.get()
+            if self.active and selected_camera!=self.camera_name.get():
+                status.set("请先停止守护，再切换摄像头。")
+                return
+            if selected_camera!=self.camera_name.get() and not self.connect(selected_camera):
+                status.set("摄像头暂时无法切换，请稍后重试。")
+                return
+            settings={"owner_name":selected_name,"api_key":key.get().strip(),
+                      "camera":self.camera_name.get()}
+            try:
+                store(SETTINGS,json.dumps(settings,ensure_ascii=False).encode("utf-8"))
+            except (OSError,pywintypes.error):
+                status.set("保存设置失败，请检查本机的文件权限。")
+                return
+            self.owner_name=settings["owner_name"]
+            self.key=settings["api_key"]
+            self.preferred_camera=settings["camera"]
+            window.destroy()
+
+        ttk.Button(form,text="重新连接",command=reconnect).grid(row=2,column=2,padx=(8,0))
+        ttk.Label(form,textvariable=self.hint,style="Muted.TLabel",wraplength=410).grid(row=3,columnspan=3,sticky="w",pady=(8,0))
+        ttk.Label(form,textvariable=status,wraplength=410).grid(row=4,columnspan=3,sticky="w",pady=(4,0))
+        if self.active:
+            status.set("API Key 在下次开始守护时生效。")
+        ttk.Button(form,text="保存",style="Primary.TButton",command=save).grid(row=5,columnspan=3,sticky="e",pady=(12,0))
+        window.bind("<Escape>",lambda event:window.destroy())
+        dark_titlebar(window)
+
+    def connect(self,selected=""):
+        if self.active:return False
+        if self.cam:
+            self.cam.cancel();self.cam.join(timeout=1.2)
+            if self.cam.is_alive():
+                self.hint.set("正在释放摄像头，请稍后再点重新连接。")
+                return False
+        self.device_choices=devices()
+        name=selected if selected in self.device_choices else next(iter(self.device_choices),"")
+        self.camera_name.set(name)
+        self.pending_enroll=False;self.cam=Camera(self.vision,name,self.device_choices.get(name,{}))
+        self.awaiting_frame=True
+        return True
+
+    def enroll(self):
+        if self.active:return
+        if self.vision.refs is not None and not show_dialog(self.root,"重新录入","用新的本人样本替换原来的登记？",accept="是",cancel="否"):return
+        self.pending_enroll=True;self.samples=[];self.sample_time=0
+        self.hint.set("请独自面向镜头，缓慢左右转头，保持光线充足")
+    def start(self):
+        if self.active:return
+        if not self.hot or not self.key or self.vision.refs is None or self.pending_enroll or not self.cam or not self.cam.latest or time.monotonic()-self.cam.latest[0]>=1.5:
+            show_dialog(self.root,"开始条件","请确认应急快捷键可用、摄像头已连接并完成本人录入。API Key 可在右上角的「设置」填写。");return
+        if not show_dialog(self.root,"开始守护","请让摄像头看清本人的脸。单人时在本机核验身份。识别不到已确认的本人时，会发送一帧给 DeepSeek 检查座位；多人时最多发送两帧复核其他人的视线。Ctrl + Alt + F12 可随时停止并恢复。",cancel="取消"):return
+        shot=self.cam.latest
+        if shot is None or time.monotonic()-shot[0]>=1.5:
+            show_dialog(self.root,"摄像头已断开","请在「设置」中重新连接摄像头。")
+            return
+        self.session_key=self.key
+        self.serial+=1;self.gate=EventGate();self.active=True;self.vision.monitoring=True;self.last_stamp=shot[0]
+        self.previous_observation=None
+        self.t0=time.monotonic();self.tokens=0;self.points=[(0,0)];self.usage.set("本次累计 0 tokens")
+        self.armed=False
+        self.owner_loss=None
+        self.status.set("启动自检 · 请让摄像头看清本人的脸，桌面仍可见")
+    def stop(self,reason=""):
+        self.serial+=1;self.active=False;self.vision.monitoring=False;self.t0=None;self.good=0;self.desktop.restore()
+        self.armed=False
+        self.owner_loss=None
+        self.status.set(reason or "已停止云端检测，桌面已恢复")
+    def close(self):
+        self.root.after_cancel(self.tick_id)
+        try:
+            self.stop()
+        finally:
+            if self.cam:self.cam.cancel()
+            self.shortcut.finish()
+            self.root.destroy()
+
+    def submit_review(self,frame,label=None):
+        result=Future()
+        key=self.session_key
+
+        def review():
+            try:
+                result.set_result(cloud(key,frame,label))
+            except Exception as exc:
+                result.set_exception(exc)
+
+        threading.Thread(target=review,name="DeepSeek review",daemon=True).start()
+        return result
+    def tick(self):
+        try:self.update()
+        except Exception as e:
+            self.good=0;self.status.set("检测异常："+str(e)[:150])
+            if self.armed:self.desktop.hide()
+            elif self.active:self.stop("启动自检失败 · "+str(e)[:100])
+        self.tick_id=self.root.after(100,self.tick)
+    def consider_event(self,previous,shot):
+        gate=self.gate
+        scene=shot[2]
+        if (gate.used or not scene or previous is None or shot[0]<gate.retry_at
+                or (gate.count>1 and (self.job is not None or gate.requests>=2))):
+            return
+        matches=[(face,self.vision.verified(previous,shot,face.track)) for face in scene]
+        owners=[face for face,matched in matches if matched]
+        if len(owners)!=1:
+            if any(matched is None for _,matched in matches):
+                gate.detail="等待两帧清晰人脸"
+                return
+            gate.local_failures+=1
+            gate.used=gate.local_failures>=3
+            gate.retry_at=shot[0]+.8
+            gate.detail="人脸与本人样本不匹配" if gate.used else "请正对镜头，正在重新核验"
+            return
+        gate.used=True
+        owner=owners[0]
+        if gate.count==1:
+            gate.owner=owner.track
+            gate.detail="本人已确认"
+            return
+        if any(self.vision.observer.gaze_at_screen(shot[1],face) for face in scene if face is not owner):
+            gate.detail="其他人正在注视屏幕"
+            return
+        gate.requests+=1
+        gate.detail="正在复核其他人的视线"
+        self.sent_session=self.t0
+        self.sent_serial=self.serial
+        self.sent_version=gate.version
+        self.sent_event=gate.event
+        self.sent_track=owner.track
+        self.sent_shot=shot
+        label=f"F{scene.index(owner)+1}"
+        self.job=self.submit_review(annotate(shot[1],scene),label)
+
+    def retry_review(self,reason,now,permanent=False):
+        gate=self.gate
+        gate.used=permanent or gate.requests>=2
+        gate.retry_at=now+1
+        gate.detail=reason+(" · 本轮复核结束" if gate.used else " · 将用新画面重试")
+
+    def record_usage(self,now,usage):
+        if type(usage)==int:
+            self.tokens+=usage
+            self.points.append((now-self.t0,self.tokens))
+            self.usage.set("本次累计 %d tokens"%self.tokens)
+        else:
+            self.usage.set("本次已报告 %d tokens · 此请求未报告用量"%self.tokens)
+
+    def begin_owner_loss(self):
+        if self.owner_loss is None:
+            self.owner_loss=object()
+            self.presence_detail=""
+
+    def finish_presence_review(self,now,fresh):
+        job,session,loss=self.presence_job
+        self.presence_job=None
+        if not self.active or session!=self.t0:
+            return
+        try:
+            reply,usage=job.result()
+            self.record_usage(now,usage)
+            if loss is self.owner_loss and fresh:
+                self.presence_detail={
+                    "occupied":"DeepSeek：座位仍有人",
+                    "empty":"DeepSeek：座位无人",
+                    "uncertain":"DeepSeek：无法确认座位状态",
+                }[presence(reply)]
+        except (requests.RequestException,ValueError,KeyError,TypeError,IndexError,AttributeError):
+            if loss is self.owner_loss:
+                self.presence_detail="DeepSeek 座位复核失败"
+
+    def finish_review(self,now,fresh):
+        job,self.job=self.job,None
+        gate=self.gate
+        current=self.sent_serial==self.serial and self.sent_event==gate.event
+        try:
+            reply,usage=job.result()
+            if self.sent_session==self.t0:
+                self.record_usage(now,usage)
+            if not current:return
+            if not fresh or self.sent_version!=gate.version or now-self.sent_shot[0]>22:
+                self.retry_review("画面中的人员已变化或回复超时",now)
+            elif agrees(reply,self.sent_shot[2],self.sent_track):
+                gate.owner=self.sent_track
+                gate.detail="本人已确认"
+            else:self.retry_review("云端未确认人数或注视方向",now)
+        except requests.HTTPError as exc:
+            if current:
+                code=exc.response.status_code if exc.response is not None else 0
+                reason={401:"API Key 无效",402:"DeepSeek 余额不足",403:"API 访问被拒绝",429:"DeepSeek 请求限流"}.get(code,"DeepSeek 请求失败")
+                self.retry_review(f"{reason}（HTTP {code}）",now,400<=code<500 and code not in (408,429))
+        except (requests.RequestException,ValueError,KeyError,TypeError,IndexError,AttributeError):
+            if current:self.retry_review("云端连接失败或回复格式异常",now)
+
+    def update(self):
+        if self.shortcut.pressed.is_set():
+            self.shortcut.pressed.clear()
+            if self.active:self.stop("已停止并恢复 · "+self.status.get())
+        now=time.monotonic()
+        if self.cam is None:return
+        shot=self.cam.latest
+        fresh=shot is not None and now-shot[0]<1.5
+        if self.presence_job is not None and self.presence_job[0].done():
+            self.finish_presence_review(now,fresh)
+        if fresh and shot[0]!=self.last_stamp:
+            if self.awaiting_frame:
+                self.hint.set("已连接 "+self.camera_name.get()+("，可以开始检测" if self.vision.refs is not None else "，请点击「录入本人」"))
+                self.awaiting_frame=False
+            stamp,frame,faces=shot;self.last_stamp=stamp
+            if self.pending_enroll and now-self.sample_time>=.45:
+                vec=self.vision.embedding(frame,faces[0]) if len(faces)==1 else None
+                eligible=vec is not None and (not self.samples or vec@self.samples[0]>.48)
+                if eligible:
+                    self.samples.append(vec);self.sample_time=now
+                    if len(self.samples)>=8:
+                        self.vision.enroll(self.samples);self.pending_enroll=False;self.hint.set("本人录入完成，已加密保存")
+                    else:self.hint.set("录入 %d / 8：保持清晰并略微转头"%len(self.samples))
+                else:self.hint.set("请让本人单独靠近镜头并保持清晰")
+            if self.active:
+                gate=self.gate
+                previous=self.previous_observation
+                self.previous_observation=shot
+                if gate.observe(faces,recovering=self.owner_loss is not None):
+                    self.begin_owner_loss()
+                if self.owner_loss is not None and not self.presence_detail and self.presence_job is None:
+                    self.presence_job=(self.submit_review(frame),self.t0,self.owner_loss)
+                    self.presence_detail="DeepSeek 正在复核座位"
+                self.consider_event(previous,shot)
+                if gate.owner is not None:
+                    self.owner_loss=None
+                    self.armed=True
+                    if self.desktop.state is not None:self.desktop.restore()
+                    detail="守护中 · 本人已验证" if gate.count==1 else "守护中 · 本人已验证，上次核验时其他人注视数为 0"
+                else:
+                    if self.armed and self.desktop.state is None:self.desktop.hide()
+                    if self.owner_loss is not None:
+                        detail=(self.presence_detail or "等待座位复核")+" · 等待重新确认本人"
+                    else:
+                        detail="无人" if not gate.count else gate.detail or "等待核验本人"
+                prefix="" if self.armed else "启动自检 · "
+                self.status.set(prefix+"本地人数 %d · %s"%(faces.count,detail))
+            owner_track=self.gate.owner if self.active else None
+            picture=annotate(frame,faces,owner_track,self.owner_name)
+            image=Image.fromarray(cv2.cvtColor(picture,cv2.COLOR_BGR2RGB));image.thumbnail((480,320))
+            self.photo=ImageTk.PhotoImage(image);self.preview.configure(image=self.photo)
+        if not fresh:
+            self.previous_observation=None
+            self.preview.configure(image="");self.hint.set(self.cam.error if shot is None else "摄像头画面超时")
+            if self.active:
+                if self.armed and self.desktop.state is None:self.desktop.hide()
+                if self.gate.owner is not None:self.begin_owner_loss()
+                self.status.set("摄像头没有新画面 · "+self.hint.get())
+                if self.gate.count is not None:self.gate=EventGate();self.serial+=1
+        if self.job is not None and self.job.done():
+            if self.active:self.finish_review(now,fresh)
+            else:self.job=None
+        if self.active and not self.armed:
+            finished=self.gate.used and self.job is None and self.gate.owner is None
+            if finished or now-self.t0>50:
+                reason=(self.gate.detail if finished else self.status.get())
+                self.stop("尚未启动守护 · "+reason+"。调整后可重新开始。")
+        if now-self.last_watch>.5:
+            self.last_watch=now
+            if self.armed and self.desktop.state is not None:self.desktop.hide()
+            self.plot(now)
+    def plot(self,now):
+        c=self.chart;c.delete("all");w=max(140,c.winfo_width()-20);h=max(55,c.winfo_height()-26)
+        span=max(10,now-self.t0 if self.t0 is not None else self.points[-1][0])
+        c.create_line(55,8,55,h,w,h,fill="#555f6f")
+        c.create_text(4,10,text=str(self.tokens),anchor="nw",fill=TEXT);c.create_text(55,h+10,text="0 s",fill=MUTED)
+        c.create_text(w,h+10,text="%.0f s"%span,anchor="e",fill=MUTED)
+        pts=[(55+(w-55)*t/span,h-(h-12)*v/max(1,self.tokens)) for t,v in self.points]
+        pts.append((w,pts[-1][1]));c.create_line(*[z for p in pts for z in p],fill=ACCENT,width=2)
+
+def request_admin():
+    approved=show_dialog(
+        None,"守屏 · 需要管理员权限",
+        "使用守屏时请以管理员身份运行。\n\n点击「是」后，请在 Windows 的权限提示中确认。确认后会直接连接本机摄像头。",
+        accept="是",cancel="否",
+    )
+    if not approved:return
+    try:
+        command=launch_arguments()
+        win32api.ShellExecute(0,"runas",command[0],subprocess.list2cmdline(command[1:]),str(ROOT),win32con.SW_SHOWNORMAL)
+    except pywintypes.error:
+        show_dialog(None,"守屏未启动","未能以管理员身份启动。请重新打开桌面上的「守屏」，并确认 Windows 的权限提示。")
+
+
+def main():
+    if "--package-check" in sys.argv:
+        import numpy as np
+        from camera import HELPER
+        vision=Vision()
+        vision.monitoring=True
+        scene=vision.inspect(np.zeros((480,640,3),np.uint8))
+        if scene.count:
+            raise RuntimeError("本地视觉模型自检失败")
+        subprocess.run([str(HELPER),"list"],capture_output=True,check=True,timeout=12,creationflags=0x08000000)
+        return
+    if "--watch-parent" in sys.argv:
+        handle=win32api.OpenProcess(0x100000,False,int(sys.argv[-1]))
+        win32event.WaitForSingleObject(handle,win32event.INFINITE);recover();return
+    if not ctypes.windll.shell32.IsUserAnAdmin():
+        request_admin()
+        return
+    mutex=win32event.CreateMutex(None,False,"Local\\DesktopWatchSingleInstance")
+    if win32api.GetLastError()==183:
+        show_dialog(None,"守屏已打开","请先退出正在运行的守屏窗口，再重新启动。")
+        return
+    recover()
+    subprocess.Popen(launch_arguments("--watch-parent",str(os.getpid())),creationflags=0x08000000)
+    root=tk.Tk()
+    try:Panel(root);root.mainloop()
+    finally:recover()
+
+if __name__=="__main__":
+    try:main()
+    except Exception as e:
+        if "--package-check" in sys.argv:raise
+        if "--watch-parent" not in sys.argv:show_dialog(None,"守屏启动失败",str(e))
